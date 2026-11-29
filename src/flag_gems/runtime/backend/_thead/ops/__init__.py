@@ -31,8 +31,7 @@ from .as_strided_scatter import as_strided_scatter
 from .baddbmm import baddbmm, baddbmm_out
 from .baddbmm_ import baddbmm_
 from .bmm import bmm, bmm_out
-from .div import true_divide, true_divide_out
-from .cdist import cdist
+from .cdist import _cdist_backward, _cdist_forward, cdist
 from .cholesky_inverse import cholesky_inverse
 from .compute_linear_combination import _compute_linear_combination
 from .conv_tbc_backward import conv_tbc_backward
@@ -42,11 +41,13 @@ from .cross_attention import cross_attention
 from .cudnn_batch_norm_backward import cudnn_batch_norm_backward, make_3d_for_bn
 from .cudnn_convolution import cudnn_convolution
 from .diagonal_scatter import diagonal_scatter
+from .div import true_divide, true_divide_out
 from .embedding_dense_backward import embedding_dense_backward
 from .erfc import erfc
 from .fill import fill_scalar_
 from .fractional_max_pool2d_backward import fractional_max_pool2d_backward
 from .fused_rms_norm_backward import _fused_rms_norm_backward
+from .gather import gather, gather_backward
 from .gcd_ import gcd, gcd_
 from .greater_ import greater_
 from .grid_sampler_3d_backward import grid_sampler_3d_backward
@@ -56,7 +57,18 @@ from .index import index
 from .index_copy_ import index_copy, index_copy_
 from .lcm import lcm, lcm_
 from .linalg_cholesky import linalg_cholesky
+from .linalg_det import (
+    _linalg_det,
+    _linalg_det_autograd,
+    linalg_det,
+)
+from .linalg_lu_factor_ex import (
+    linalg_lu_factor_ex,
+    linalg_lu_factor_ex_autograd,
+    linalg_lu_factor_ex_out,
+)
 from .linalg_matrix_power import linalg_matrix_power, linalg_matrix_power_out
+from .linalg_svd import _linalg_svd, linalg_svd
 from .linalg_svdvals import linalg_svdvals
 from .linear import linear
 from .linear_backward import linear_backward
@@ -118,10 +130,15 @@ from .upsample_lanczos2d_aa_vec import _upsample_lanczos2d_aa_vec
 
 __all__ = [
     "_adaptive_avg_pool3d_backward",
+    "_cdist_backward",
+    "_cdist_forward",
     "_compute_linear_combination",
     "_conv_depthwise2d",
     "_flash_attention_forward",
     "_fused_rms_norm_backward",
+    "_linalg_det",
+    "_linalg_det_autograd",
+    "_linalg_svd",
     "_resize_output_",
     "_scaled_dot_product_attention_math",
     "_scaled_dot_product_fused_attention_overrideable",
@@ -154,6 +171,8 @@ __all__ = [
     "erfc",
     "fill_scalar_",
     "fractional_max_pool2d_backward",
+    "gather",
+    "gather_backward",
     "gcd",
     "gcd_",
     "greater_",
@@ -166,8 +185,13 @@ __all__ = [
     "lcm",
     "lcm_",
     "linalg_cholesky",
+    "linalg_det",
+    "linalg_lu_factor_ex",
+    "linalg_lu_factor_ex_autograd",
+    "linalg_lu_factor_ex_out",
     "linalg_matrix_power",
     "linalg_matrix_power_out",
+    "linalg_svd",
     "linalg_svdvals",
     "linear",
     "linear_backward",

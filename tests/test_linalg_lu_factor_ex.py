@@ -487,3 +487,51 @@ def test_linalg_lu_factor_ex_out(shape, dtype, pivot):
         reconstructed = res_l @ res_u
         ref_reconstructed = ref_l @ ref_u
     utils.gems_assert_close(reconstructed, ref_reconstructed, dtype, reduce_dim=k)
+
+
+@pytest.mark.linalg_lu_factor_ex
+@pytest.mark.skipif(VENDOR != "thead", reason="T-Head BF16 LU support")
+@pytest.mark.parametrize("shape", [(4, 4), (2, 5, 3), (2, 3, 7), (65, 4)])
+def test_thead_bfloat16_lu_factor_ex(shape):
+    generator = torch.Generator().manual_seed(89)
+    matrix = torch.randn(shape, generator=generator) * 0.125
+    matrix.diagonal(dim1=-2, dim2=-1).add_(2)
+    matrix = matrix.flip(-2).to(torch.bfloat16)
+    grad = torch.randn(shape, generator=generator).to(torch.bfloat16)
+    ref_input = matrix.float().requires_grad_()
+    ref = torch.linalg.lu_factor_ex(ref_input)
+    (ref_grad,) = torch.autograd.grad(ref.LU, ref_input, grad.float())
+
+    inp = matrix.to(DEVICE).requires_grad_()
+    with flag_gems.use_gems(include=["linalg_lu_factor_ex", "linalg_lu_factor_ex_out"]):
+        result = torch.linalg.lu_factor_ex(inp, check_errors=True)
+        (input_grad,) = torch.autograd.grad(result.LU, inp, grad.to(DEVICE))
+        out = (
+            torch.empty(0, dtype=torch.bfloat16, device=DEVICE),
+            torch.empty(0, dtype=torch.int32, device=DEVICE),
+            torch.empty(0, dtype=torch.int32, device=DEVICE),
+        )
+        out_result = torch.linalg.lu_factor_ex(inp.detach(), out=out)
+
+    assert result.LU.dtype == input_grad.dtype == torch.bfloat16
+    assert result.pivots.dtype == result.info.dtype == torch.int32
+    torch.testing.assert_close(result.LU.cpu(), ref.LU.to(torch.bfloat16))
+    torch.testing.assert_close(
+        input_grad.cpu(), ref_grad.to(torch.bfloat16), rtol=0.016, atol=0.002
+    )
+    torch.testing.assert_close(result.pivots.cpu(), ref.pivots)
+    torch.testing.assert_close(result.info.cpu(), ref.info)
+    for tensor, actual, expected in zip(out, out_result, result):
+        assert actual is tensor
+        torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.linalg_lu_factor_ex
+@pytest.mark.skipif(VENDOR != "thead", reason="T-Head BF16 LU support")
+def test_thead_bfloat16_lu_factor_ex_check_errors():
+    matrix = torch.zeros((2, 4, 4), dtype=torch.bfloat16, device=DEVICE)
+    with flag_gems.use_gems(include=["linalg_lu_factor_ex"]):
+        result = torch.linalg.lu_factor_ex(matrix)
+        torch.testing.assert_close(result.info.cpu(), torch.ones(2, dtype=torch.int32))
+        with pytest.raises(RuntimeError, match="lu_factor_ex"):
+            torch.linalg.lu_factor_ex(matrix, check_errors=True)

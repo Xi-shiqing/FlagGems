@@ -16,15 +16,22 @@
 """PPU FP32 gating with the rounding of the separate FlagGems operations."""
 
 import torch
-from torch.autograd.function import once_differentiable
 import triton
 import triton.language as tl
+from torch.autograd.function import once_differentiable
 from triton.language.extra import libdevice
 
 import flag_gems
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import full_write_allocation, libentry, pointwise_dynamic
+from flag_gems.utils import (
+    full_write_allocation,
+    libentry,
+    pointwise_dynamic,
+    tl_extra_shim,
+)
 from flag_gems.utils.triton_lang_extension import div_rn
+
+exp2 = tl_extra_shim.exp2
 
 
 @triton.jit
@@ -43,35 +50,51 @@ def _add_rn(a, b):
     )
 
 
+@triton.jit
+def _sigmoid_for_gate(x, DTYPE: tl.constexpr):
+    if DTYPE == tl.bfloat16:
+        # The standalone BF16 path uses the generic sigmoid implementation.
+        log2e: tl.constexpr = 1.4426950408889634
+        sigma = 1 / (1 + exp2(-x * log2e))
+        return sigma.to(DTYPE).to(tl.float32)
+    return div_rn(1.0, 1.0 + libdevice.exp(-x))
+
+
+@triton.jit
+def _silu_for_gate(x, DTYPE: tl.constexpr):
+    if DTYPE == tl.bfloat16:
+        activation = tl.fdiv(x, 1.0 + tl.exp(-x))
+        return activation.to(DTYPE).to(tl.float32)
+    return div_rn(x, 1.0 + libdevice.exp(-x))
+
+
 @pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def _sigmoid_mul(gate, value):
-    gate, value = gate.to(tl.float32), value.to(tl.float32)
-    sigma = div_rn(1.0, 1.0 + libdevice.exp(-gate))
-    return _mul_rn(sigma, value)
+    sigma = _sigmoid_for_gate(gate.to(tl.float32), gate.dtype)
+    return _mul_rn(sigma, value.to(tl.float32))
 
 
 @pointwise_dynamic(promotion_methods=[(0, 1, 2, "DEFAULT")])
 @triton.jit
 def _sigmoid_mul_add(gate, value, shift):
-    gate, value, shift = gate.to(tl.float32), value.to(tl.float32), shift.to(tl.float32)
-    sigma = div_rn(1.0, 1.0 + libdevice.exp(-gate))
-    return _add_rn(_mul_rn(sigma, value), shift)
+    sigma = _sigmoid_for_gate(gate.to(tl.float32), gate.dtype)
+    product = _mul_rn(sigma, value.to(tl.float32)).to(gate.dtype).to(tl.float32)
+    return _add_rn(product, shift.to(tl.float32))
 
 
 @pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def _silu_mul(gate, value):
-    gate, value = gate.to(tl.float32), value.to(tl.float32)
-    activation = div_rn(gate, 1.0 + libdevice.exp(-gate))
-    return _mul_rn(activation, value)
+    activation = _silu_for_gate(gate.to(tl.float32), gate.dtype)
+    return _mul_rn(activation, value.to(tl.float32))
 
 
 @pointwise_dynamic(promotion_methods=[(0, 1, 2, "DEFAULT")])
 @triton.jit
 def _mul_add(activation, value, shift):
-    activation, value, shift = activation.to(tl.float32), value.to(tl.float32), shift.to(tl.float32)
-    return _add_rn(_mul_rn(activation, value), shift)
+    product = _mul_rn(activation.to(tl.float32), value.to(tl.float32))
+    return _add_rn(product.to(activation.dtype).to(tl.float32), shift.to(tl.float32))
 
 
 @libentry()
@@ -82,20 +105,22 @@ def _flat(gate, value, shift, output, n, MODE: tl.constexpr, HAS_SHIFT: tl.const
     x = tl.load(gate + offsets, mask, other=0.0).to(tl.float32)
     y = tl.load(value + offsets, mask, other=0.0).to(tl.float32)
     if MODE == 0:
-        x = div_rn(1.0, 1.0 + libdevice.exp(-x))
+        x = _sigmoid_for_gate(x, gate.dtype.element_ty)
     elif MODE == 1:
-        x = div_rn(x, 1.0 + libdevice.exp(-x))
+        x = _silu_for_gate(x, gate.dtype.element_ty)
     result = _mul_rn(x, y)
     if HAS_SHIFT:
         bias = tl.load(shift + offsets, mask, other=0.0).to(tl.float32)
-        result = _add_rn(result, bias)
+        result = _add_rn(result.to(output.dtype.element_ty).to(tl.float32), bias)
     tl.store(output + offsets, result, mask)
 
 
 def _check_inputs(gate, value, shift):
     tensors = [gate, value] + ([] if shift is None else [shift])
-    if any(tensor.dtype != torch.float32 for tensor in tensors):
-        raise TypeError("PPU gating requires FP32 inputs")
+    if gate.dtype not in (torch.float32, torch.bfloat16) or any(
+        tensor.dtype != gate.dtype for tensor in tensors
+    ):
+        raise TypeError("PPU gating requires inputs with a shared FP32 or BF16 dtype")
     if any(tensor.device != gate.device for tensor in tensors) or gate.device.type != "cuda":
         raise ValueError("PPU gating inputs must share one CUDA-compatible device")
 

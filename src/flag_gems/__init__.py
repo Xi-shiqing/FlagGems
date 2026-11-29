@@ -443,7 +443,12 @@ _FULL_CONFIG = (
     ("_is_all_true", _is_all_true),
     ("_is_any_true", _is_any_true),
     ("_jagged_to_padded_dense_forward", _jagged_to_padded_dense_forward),
-    ("_linalg_det", _linalg_det),
+    (
+        "_linalg_det",
+        _linalg_det,
+        None,
+        (("AutogradCUDA", _linalg_det_autograd),) if vendor_name == "thead" else (),
+    ),
     ("_linalg_eigh", _linalg_eigh),
     ("_linalg_eigvals", _linalg_eigvals),
     ("_linalg_slogdet", _linalg_slogdet),
@@ -1394,7 +1399,14 @@ _FULL_CONFIG = (
     ("linalg_lu.out", linalg_lu_out),
     ("linalg_lu_factor", linalg_lu_factor),
     ("linalg_lu_factor.out", linalg_lu_factor_out),
-    ("linalg_lu_factor_ex", linalg_lu_factor_ex),
+    (
+        "linalg_lu_factor_ex",
+        linalg_lu_factor_ex,
+        None,
+        (("AutogradCUDA", linalg_lu_factor_ex_autograd),)
+        if vendor_name == "thead"
+        else (),
+    ),
     ("linalg_lu_factor_ex.out", linalg_lu_factor_ex_out),
     ("linalg_lu_solve", linalg_lu_solve),
     ("linalg_matmul", linalg_matmul),

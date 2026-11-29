@@ -139,3 +139,73 @@ def test_gather_backward(inp_shape, dim, dtype, duplicate_indices):
     res_out = flag_gems.gather_backward(grad, inp, dim, index, False)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.skipif(flag_gems.vendor_name != "thead", reason="THEAD BF16 gather backward")
+@pytest.mark.gather_backward
+@pytest.mark.parametrize("dim", [0, 1, -1])
+def test_gather_backward_bf16_expanded_indices(dim):
+    inp_cpu = torch.zeros((4, 4, 4), dtype=torch.bfloat16, requires_grad=True)
+    axis = dim % inp_cpu.ndim
+    index_shape = [1, 1, 1]
+    index_shape[axis] = 3
+    expanded_shape = list(inp_cpu.shape)
+    expanded_shape[axis] = 3
+    base_index = torch.tensor([2, 0, 2]).reshape(index_shape)
+    index_cpu = base_index.expand(expanded_shape)
+    grad_cpu = torch.arange(index_cpu.numel(), dtype=torch.bfloat16).reshape(
+        expanded_shape[::-1]
+    ).permute(2, 1, 0)
+    (expected,) = torch.autograd.grad(
+        inp_cpu.gather(dim, index_cpu), inp_cpu, grad_cpu
+    )
+
+    inp = inp_cpu.detach().to(flag_gems.device).requires_grad_()
+    index = base_index.to(flag_gems.device).expand(expanded_shape)
+    grad = grad_cpu.to(flag_gems.device)
+    with flag_gems.use_gems(include=["gather", "gather_backward"]):
+        (actual,) = torch.autograd.grad(inp.gather(dim, index), inp, grad)
+
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(flag_gems.vendor_name != "thead", reason="THEAD BF16 gather backward")
+@pytest.mark.gather_backward
+@pytest.mark.parametrize(
+    "input_shape, indices, sparse_grad",
+    [
+        ((), [0, 0, 0], False),
+        ((), 0, False),
+        ((4,), 2, False),
+        ((), [], False),
+        ((), [0, 0, 0], True),
+    ],
+)
+def test_gather_backward_bf16_scalar(input_shape, indices, sparse_grad):
+    inp_cpu = torch.zeros(input_shape, dtype=torch.bfloat16, requires_grad=True)
+    index_cpu = torch.tensor(indices, dtype=torch.int64)
+    grad_cpu = torch.arange(1, index_cpu.numel() + 1, dtype=torch.bfloat16).reshape(
+        index_cpu.shape
+    )
+    expected = inp_cpu.gather(0, index_cpu, sparse_grad=sparse_grad)
+    (expected_grad,) = torch.autograd.grad(expected, inp_cpu, grad_cpu)
+
+    inp = inp_cpu.detach().to(flag_gems.device).requires_grad_()
+    index = index_cpu.to(flag_gems.device)
+    grad = grad_cpu.to(flag_gems.device)
+    with flag_gems.use_gems(include=["gather", "gather_backward"]):
+        actual = inp.gather(0, index, sparse_grad=sparse_grad)
+        (actual_grad,) = torch.autograd.grad(actual, inp, grad)
+
+    torch.testing.assert_close(actual.cpu(), expected)
+    if sparse_grad:
+        direct = flag_gems.gather_backward(grad, inp, 0, index, True)
+        torch.testing.assert_close(direct._indices().cpu(), expected_grad._indices())
+        torch.testing.assert_close(direct._values().cpu(), expected_grad._values())
+        assert actual_grad.layout == torch.sparse_coo
+        torch.testing.assert_close(
+            actual_grad._indices().cpu(), expected_grad._indices()
+        )
+        torch.testing.assert_close(actual_grad._values().cpu(), expected_grad._values())
+    else:
+        torch.testing.assert_close(actual_grad.cpu(), expected_grad)

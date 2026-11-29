@@ -372,3 +372,37 @@ def test__linalg_svd_driver_checked_before_dtype():
 
     with pytest.raises(RuntimeError, match="unknown svd driver"):
         flag_gems._linalg_svd(inp, full_matrices=False, driver="bogus")
+
+
+@pytest.mark.linalg_svd
+@pytest.mark.skipif(flag_gems.vendor_name != "thead", reason="THEAD BF16 SVD")
+@pytest.mark.parametrize(
+    "private,full_matrices,autocast",
+    [(False, False, False), (False, True, True), (True, False, True)],
+)
+def test_linalg_svd_thead_bfloat16_backward(private, full_matrices, autocast):
+    cpu_input = torch.tensor(
+        [
+            [[3.0, 0.125], [0.25, 2.0], [0.125, -0.25]],
+            [[2.0, -0.125], [0.125, 4.0], [0.25, 0.125]],
+        ],
+        dtype=torch.bfloat16,
+    )
+    inp = cpu_input.to(flag_gems.device).requires_grad_()
+    with flag_gems.use_gems(include=["linalg_svd", "_linalg_svd"]):
+        with torch.autocast(inp.device.type, dtype=torch.bfloat16, enabled=autocast):
+            if private:
+                factors = torch.ops.aten._linalg_svd.default(inp, full_matrices)
+            else:
+                factors = torch.linalg.svd(inp, full_matrices=full_matrices)
+
+        assert all(factor.dtype == torch.bfloat16 for factor in factors)
+        reconstructed = _reconstruct(*(factor.float() for factor in factors))
+        grad = torch.autograd.grad(reconstructed.sum(), inp)[0]
+
+    expected_shapes = [(2, 3, 3 if full_matrices else 2), (2, 2), (2, 2, 2)]
+    assert [tuple(factor.shape) for factor in factors] == expected_shapes
+    torch.testing.assert_close(
+        reconstructed.detach().cpu(), cpu_input.float(), atol=0.02, rtol=0.01
+    )
+    torch.testing.assert_close(grad.cpu(), torch.ones_like(cpu_input), atol=0.025, rtol=0.01)

@@ -36,3 +36,40 @@ def test_cdist_forward(shapes, dtype):
     # cdist L2 computation accumulates error over feature dimension (M up to 128);
     # atol=0.01 is sufficient for float32 comparison
     utils.gems_assert_close(res_out, ref_out, dtype, atol=0.01)
+
+
+@pytest.mark.cdist_forward
+@pytest.mark.skipif(flag_gems.vendor_name != "thead", reason="THEAD BF16 cdist")
+@pytest.mark.parametrize(
+    "p, mode", [(0.0, None), (1.0, None), (1.5, None), (2.0, 2), (float("inf"), None)]
+)
+def test_cdist_forward_bf16_autograd(p, mode):
+    x1 = (
+        torch.tensor(
+            [[[2.0, 4.0], [0.25, 1.0]]],
+            device=flag_gems.device,
+            dtype=torch.bfloat16,
+        )
+        .transpose(-1, -2)
+        .requires_grad_()
+    )
+    x2 = torch.tensor(
+        [[[0.00390625, 0.0]], [[-0.00390625, 0.5]], [[-1.0, 0.0]]],
+        device=flag_gems.device,
+        dtype=torch.bfloat16,
+        requires_grad=True,
+    )
+    ref_x1 = x1.detach().cpu().float().requires_grad_()
+    ref_x2 = x2.detach().cpu().float().requires_grad_()
+    expected = torch.ops.aten._cdist_forward(ref_x1, ref_x2, p, mode)
+    expected_grads = torch.autograd.grad(expected.sum(), (ref_x1, ref_x2))
+
+    with flag_gems.use_gems(include=["_cdist_forward", "_cdist_backward"]):
+        actual = torch.ops.aten._cdist_forward(x1, x2, p, mode)
+        actual_grads = torch.autograd.grad(actual.sum(), (x1, x2))
+
+    torch.testing.assert_close(actual.cpu(), expected.to(torch.bfloat16))
+    for actual_grad, expected_grad in zip(actual_grads, expected_grads):
+        torch.testing.assert_close(
+            actual_grad.cpu(), expected_grad.to(torch.bfloat16), atol=0.02, rtol=0.02
+        )

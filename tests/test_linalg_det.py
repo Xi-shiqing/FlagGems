@@ -273,3 +273,101 @@ def test_linalg_det_out_errors():
         flag_gems.linalg_det_out(
             A, out=torch.empty((4,), dtype=A.dtype, device=flag_gems.device)
         )
+
+
+@pytest.mark.linalg_det
+@pytest.mark.skipif(flag_gems.vendor_name != "thead", reason="THEAD BF16 determinant")
+@pytest.mark.parametrize("internal", [False, True])
+@pytest.mark.parametrize(
+    "case", ["pivot", "batched_singular_autocast", "4x4", "7x7_transposed", "33x33"]
+)
+def test_linalg_det_thead_bfloat16(internal, case):
+    matrices = [
+        [[0.0, 3.0, 5.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0]],
+        [[1.0, 2.0, 3.0], [1.0, 2.0, 3.0], [0.0, 0.0, 1.0]],
+        [[0.0, 1.0, 3.0], [2.0, 0.0, 1.0], [0.0, 1.0, 3.0]],
+    ]
+    if case in ("pivot", "batched_singular_autocast"):
+        data = matrices[0] if case == "pivot" else matrices
+        a_cpu = torch.tensor(data, dtype=torch.bfloat16)
+        # Both rank-2 inputs have nonzero cofactors. The CPU reference
+        # distinguishes exact-zero and residual-nonzero LU determinants.
+    else:
+        n = int(case.split("x")[0])
+        generator = torch.Generator().manual_seed(17)
+        a_cpu = (
+            torch.randn((2, n, n), generator=generator) * 0.125 + torch.eye(n)
+        ).roll(1, dims=-2).bfloat16()
+        if case == "7x7_transposed":
+            a_cpu = a_cpu.mT
+    a = a_cpu.to(flag_gems.device).requires_grad_()
+    reference = a_cpu.float().requires_grad_()
+    aten_det = torch.ops.aten._linalg_det.default
+    expected, expected_lu, expected_pivots = aten_det(reference)
+    cotangent = torch.linspace(-0.75, 0.5, expected.numel()).reshape(expected.shape)
+    (expected_grad,) = torch.autograd.grad(expected, reference, cotangent)
+    op = aten_det if internal else torch.linalg.det
+
+    with flag_gems.use_gems():
+        with torch.autocast(
+            device_type=a.device.type,
+            dtype=torch.bfloat16,
+            enabled=case == "batched_singular_autocast",
+        ):
+            result = op(a)
+        value = result[0] if internal else result
+        (grad,) = torch.autograd.grad(value, a, cotangent.to(a))
+
+    if internal:
+        result, lu, pivots = result
+        assert not lu.requires_grad
+        torch.testing.assert_close(lu.cpu(), expected_lu.bfloat16(), check_stride=True)
+        torch.testing.assert_close(pivots.cpu(), expected_pivots)
+
+    torch.testing.assert_close(result.cpu(), expected.bfloat16())
+    torch.testing.assert_close(grad.cpu(), expected_grad.bfloat16())
+
+
+
+@pytest.mark.linalg_det
+@pytest.mark.skipif(flag_gems.vendor_name != "thead", reason="THEAD BF16 determinant")
+@pytest.mark.parametrize("shape", [(3, 0, 0), (0, 3, 3)])
+def test_linalg_det_thead_bfloat16_empty(shape):
+    a = torch.empty(shape, dtype=torch.bfloat16, device=flag_gems.device)
+    a.requires_grad_()
+    ref = torch.ops.aten._linalg_det.default(a.cpu().float())
+    expected, expected_lu, expected_pivots = ref
+
+    with flag_gems.use_gems():
+        det = torch.linalg.det(a)
+        internal, lu, pivots = torch.ops.aten._linalg_det.default(a)
+        (grad,) = torch.autograd.grad(det.sum(), a, allow_unused=True)
+
+    assert grad is None
+    torch.testing.assert_close(det.cpu(), expected.bfloat16())
+    torch.testing.assert_close(internal.cpu(), expected.bfloat16())
+    torch.testing.assert_close(lu.cpu(), expected_lu.bfloat16(), check_stride=True)
+    torch.testing.assert_close(pivots.cpu(), expected_pivots)
+
+
+
+@pytest.mark.linalg_det
+@pytest.mark.skipif(flag_gems.vendor_name != "thead", reason="THEAD FP32 dispatch")
+def test_linalg_det_thead_float32_autograd_fallback():
+    a = torch.eye(3, dtype=torch.float32, device=flag_gems.device).requires_grad_()
+    with flag_gems.use_gems():
+        det = torch.linalg.det(a)
+        assert det.grad_fn is not None
+        (grad,) = torch.autograd.grad(det, a, allow_unused=True)
+    assert grad is None
+    assert det.item() == 1.0
+
+
+
+@pytest.mark.linalg_det
+@pytest.mark.skipif(flag_gems.vendor_name != "thead", reason="THEAD BF16 determinant")
+def test_flag_gems_linalg_det_thead_bfloat16_backward():
+    a = torch.eye(3, dtype=torch.bfloat16, device=flag_gems.device).requires_grad_()
+    det = flag_gems.linalg_det(a)
+    (grad,) = torch.autograd.grad(det, a)
+    torch.testing.assert_close(grad, a.detach())

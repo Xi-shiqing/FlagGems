@@ -1,10 +1,12 @@
 import logging
 
 import torch
-import flag_gems
 import triton
 import triton.language as tl
 
+import flag_gems
+from flag_gems.ops.cdist import _cdist_backward as _generic_cdist_backward
+from flag_gems.ops.cdist import _cdist_forward as _generic_cdist_forward
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, tl_extra_shim
 
@@ -238,21 +240,67 @@ def _cdist_p_grad_x2_kernel(x1, x2, dist, grad_out, grad_x2,
     acc = tl_extra_shim.add_rn(acc, acc3)
     tl.store(grad_x2 + idx, acc)
 
-def _cdist_forward(x1, x2, p):
+def _cdist_pairwise(x1, x2, p, out_dtype=None):
     batch_shape = torch.broadcast_shapes(x1.shape[:-2], x2.shape[:-2])
     points, features = x1.shape[-2:]
     refs = x2.shape[-2]
     x1c = x1.expand(*batch_shape, points, features).contiguous()
     x2c = x2.expand(*batch_shape, refs, features).contiguous()
-    out = torch.empty((*batch_shape, points, refs), device=x1.device, dtype=x1.dtype)
+    out_shape = (*batch_shape, points, refs)
+    out_dtype = x1.dtype if out_dtype is None else out_dtype
     if features == 0:
-        out = torch.zeros((*batch_shape, points, refs), device=x1.device, dtype=x1.dtype)
-    elif points and refs and out.numel():
+        return torch.zeros(out_shape, device=x1.device, dtype=out_dtype)
+    out = torch.empty(out_shape, device=x1.device, dtype=out_dtype)
+    if out.numel():
         batches = out.numel() // (points * refs)
         _cdist_p_kernel[(points * refs, batches)](
             x1c, x2c, out, float(p), P=points, R=refs, M=features,
             BLOCK_M=triton.next_power_of_2(features), num_warps=1, num_stages=1)
-    return x1c, x2c, out
+    return out
+
+
+def _cdist_forward(x1, x2, p=2.0, compute_mode=None):
+    if x1.dtype != torch.bfloat16:
+        return _generic_cdist_forward(x1, x2, p, compute_mode)
+    if compute_mode not in (None, 0, 1, 2):
+        raise ValueError("cdist compute_mode must be 0, 1, or 2")
+    return cdist(x1, x2, p, compute_mode)
+
+
+def _cdist_backward(grad, x1, x2, p, cdist):
+    if x1.dtype != torch.bfloat16:
+        return _generic_cdist_backward(grad, x1, x2, p, cdist)
+    if x1.numel() == 0 or grad.numel() == 0:
+        return torch.zeros_like(x1)
+    batch_shape = torch.broadcast_shapes(x1.shape[:-2], x2.shape[:-2])
+    points, features = x1.shape[-2:]
+    refs = x2.shape[-2]
+    x1c = x1.expand(*batch_shape, points, features).contiguous()
+    x2c = x2.expand(*batch_shape, refs, features).contiguous()
+    with torch_device_fn.device(x1.device):
+        # The infinity-norm backward compares each absolute difference with
+        # the maximum. Rounding that maximum to BF16 can lose all matches.
+        if p == float("inf"):
+            cdist = _cdist_pairwise(x1c, x2c, p, torch.float32)
+        gx1 = _cdist_grad_x1(grad.contiguous(), x1c, x2c, p, cdist.contiguous())
+    return flag_gems.sum_to_size(gx1, x1.shape)
+
+
+def _cdist_grad_x1(grad, x1, x2, p, dist):
+    points, features = x1.shape[-2:]
+    refs = x2.shape[-2]
+    gx1 = torch.empty_like(x1)
+    if p == 2.0:
+        block_r = min(triton.next_power_of_2(refs), 64)
+        _cdist_l2_grad_x1_reduce_kernel[(gx1.numel(),)](
+            x1, x2, dist, grad, gx1,
+            P=points, R=refs, M=features, BLOCK_R=block_r,
+            num_warps=1, num_stages=1)
+    else:
+        _cdist_p_grad_x1_kernel[(gx1.numel(),)](
+            x1, x2, dist, grad, gx1, float(p),
+            P=points, R=refs, M=features, num_warps=1, num_stages=1)
+    return gx1
 
 
 def _cdist_setup_context(ctx, inputs, output):
@@ -261,7 +309,7 @@ def _cdist_setup_context(ctx, inputs, output):
     ctx.save_for_backward(x1, x2, output)
 
 
-def _cdist_backward(ctx, grad_out):
+def _cdist_autograd_backward(ctx, grad_out):
     x1, x2, dist = ctx.saved_tensors
     p = ctx.p
     batch_shape = torch.broadcast_shapes(x1.shape[:-2], x2.shape[:-2])
@@ -279,19 +327,10 @@ def _cdist_backward(ctx, grad_out):
     grad_out = grad_out.contiguous()
     gx1 = gx2 = None
     with torch_device_fn.device(x1.device):
+        if x1.dtype == torch.bfloat16 and p == float("inf"):
+            dist = _cdist_pairwise(x1c, x2c, p, torch.float32)
         if ctx.needs_input_grad[0]:
-            gx1 = torch.empty_like(x1c)
-            if gx1.numel():
-                if p == 2.0:
-                    block_r = min(triton.next_power_of_2(refs), 64)
-                    _cdist_l2_grad_x1_reduce_kernel[(gx1.numel(),)](
-                        x1c, x2c, dist, grad_out, gx1,
-                        P=points, R=refs, M=features, BLOCK_R=block_r,
-                        num_warps=1, num_stages=1)
-                else:
-                    _cdist_p_grad_x1_kernel[(gx1.numel(),)](
-                        x1c, x2c, dist, grad_out, gx1, float(p),
-                        P=points, R=refs, M=features, num_warps=1, num_stages=1)
+            gx1 = _cdist_grad_x1(grad_out, x1c, x2c, p, dist)
             gx1 = flag_gems.sum_to_size(gx1, x1.shape)
         if ctx.needs_input_grad[1]:
             gx2 = torch.empty_like(x2c)
@@ -313,13 +352,13 @@ def _cdist_backward(ctx, grad_out):
 class _CDistFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x1, x2, p, compute_mode):
-        output = _cdist_forward(x1, x2, p)[2]
+        output = _cdist_pairwise(x1, x2, p)
         _cdist_setup_context(ctx, (x1, x2, p, compute_mode), output)
         return output
 
     @staticmethod
     def backward(ctx, grad_output):
-        return _cdist_backward(ctx, grad_output)
+        return _cdist_autograd_backward(ctx, grad_output)
 
 
 
