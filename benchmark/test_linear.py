@@ -15,6 +15,8 @@
 import pytest
 import torch
 
+import flag_gems
+
 from . import base, consts
 
 
@@ -25,7 +27,8 @@ class LinearBenchmark(base.BlasBenchmark):
         batch = input_tensor.shape[0]
         out_features = weight.shape[0]
         in_features = weight.shape[1]
-        return batch * out_features * (2 * in_features + 1)
+        bias = args[2] if len(args) > 2 else kwargs.get("bias")
+        return batch * out_features * (2 * in_features + int(bias is not None))
 
 
 def _input_fn(b, m, n, k, dtype, device, b_column_major):
@@ -45,3 +48,30 @@ def test_linear():
     )
 
     bench.run()
+
+
+class SquareAutocastBenchmark(LinearBenchmark):
+    def set_shapes(self, shape_file_path=None):
+        self.shapes = [(1, m, k, k) for m in (242, 256) for k in (256, 384)]
+
+
+def _autocast_inputs(b, m, n, k, dtype, device, b_column_major):
+    yield torch.randn((m, k), dtype=dtype, device=device), torch.randn(
+        (n, k), dtype=torch.float32, device=device
+    )
+
+
+@pytest.mark.linear
+@pytest.mark.skipif(flag_gems.vendor_name != "thead", reason="T-Head PPU autocast")
+def test_square_bf16_linear_autocast():
+    bench = SquareAutocastBenchmark(
+        op_name="linear",
+        input_fn=_autocast_inputs,
+        torch_op=torch.nn.functional.linear,
+        dtypes=[torch.bfloat16],
+    )
+    with (
+        torch.no_grad(),
+        torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False),
+    ):
+        bench.run()

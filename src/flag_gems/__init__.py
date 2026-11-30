@@ -1403,9 +1403,11 @@ _FULL_CONFIG = (
         "linalg_lu_factor_ex",
         linalg_lu_factor_ex,
         None,
-        (("AutogradCUDA", linalg_lu_factor_ex_autograd),)
-        if vendor_name == "thead"
-        else (),
+        (
+            (("AutogradCUDA", linalg_lu_factor_ex_autograd),)
+            if vendor_name == "thead"
+            else ()
+        ),
     ),
     ("linalg_lu_factor_ex.out", linalg_lu_factor_ex_out),
     ("linalg_lu_solve", linalg_lu_solve),
@@ -1459,7 +1461,16 @@ _FULL_CONFIG = (
     ("linalg_vecdot", linalg_vecdot),
     ("linalg_vecdot.out", linalg_vecdot_out),
     ("linalg_vector_norm", vector_norm),
-    ("linear", linear),
+    (
+        "linear",
+        linear,
+        None,
+        (
+            (("AutocastCUDA", linear_autocast),)
+            if vendor_name == "thead" and hasattr(torch.library, "get_kernel")
+            else ()
+        ),
+    ),
     ("linear_backward", linear_backward),
     ("linspace", linspace),
     ("log", log),
@@ -2286,6 +2297,14 @@ def enable(
         cpp_patched_ops=list(set(aten_patch_list)),
         lib=lib,
     )
+    # T-Head normally leaves the CUDA linear key to ATen. Its autocast key is independent.
+    if (
+        vendor_name == "thead"
+        and hasattr(torch.library, "get_kernel")
+        and "linear" not in exclude_ops
+        and "linear" not in current_work_registrar.get_all_ops()
+    ):
+        lib.impl("linear", linear_autocast, "AutocastCUDA")
     setup_flaggems_logging(path=path, record=record, once=once)
 
 

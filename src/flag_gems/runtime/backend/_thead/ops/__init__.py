@@ -69,6 +69,7 @@ from .linalg_matrix_power import linalg_matrix_power, linalg_matrix_power_out
 from .linalg_svd import _linalg_svd, linalg_svd
 from .linalg_svdvals import linalg_svdvals
 from .linear import linear
+from .linear_autocast import linear_autocast
 from .linear_backward import linear_backward
 from .log_normal_ import log_normal_, log_normal_heur_block, log_normal_heur_num_warps
 from .log_sigmoid_backward import log_sigmoid_backward, log_sigmoid_backward_out
@@ -198,6 +199,7 @@ __all__ = [
     "linalg_svd",
     "linalg_svdvals",
     "linear",
+    "linear_autocast",
     "linear_backward",
     "log_normal_",
     "log_normal_heur_block",
