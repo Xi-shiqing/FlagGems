@@ -24,6 +24,7 @@ from ._unsafe_masked_index_put_accumulate import _unsafe_masked_index_put_accumu
 from ._upsample_nearest_exact2d_backward import _upsample_nearest_exact2d_backward
 from .adaptive_max_pool2d_backward import adaptive_max_pool2d_backward
 from .adaptive_max_pool3d_backward import adaptive_max_pool3d_backward
+from .add import add
 from .addmm import addmm, addmm_out
 from .addmm_ import addmm_
 from .addmv_ import addmv_
@@ -150,6 +151,7 @@ __all__ = [
     "_upsample_nearest_exact2d_backward",
     "adaptive_max_pool2d_backward",
     "adaptive_max_pool3d_backward",
+    "add",
     "addmm",
     "addmm_",
     "addmm_out",
