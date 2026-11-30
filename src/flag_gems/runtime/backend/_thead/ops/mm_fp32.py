@@ -23,6 +23,8 @@ from flag_gems.ops.tf32_precision import (
     tf32_enabled_for_active_module,
 )
 
+from .mm_inline_split import try_inline_split
+
 CACHE_USAGE_THRESHOLD = 0.8
 
 logger = logging.getLogger(__name__)
@@ -271,6 +273,9 @@ def ppu_h100_fp32_splitk_scenario(a, b, M, N, K):
 def ppu_h100_fp32_splitk_mm(a, b, c, M, N, K):
     split_k = _ppu_h100_splitk_parts(M, N, K)
     assert split_k is not None
+    direct = try_inline_split(a, b, c, M, N, K, split_k, mm_direct_fused)
+    if direct is not None:
+        return direct
     block = 64
     partials = _native_output.empty_for_overwrite(
         (split_k, M, N), device=a.device, dtype=torch.float32

@@ -94,6 +94,16 @@ def to_copy(
     non_blocking=False,
     memory_format=None,
 ):
+    return _to_copy_impl(
+        x, _to_copy_func, dtype=dtype, layout=layout, device=device,
+        pin_memory=pin_memory, non_blocking=non_blocking, memory_format=memory_format,
+    )
+
+
+def _to_copy_impl(
+    x, convert, *, dtype=None, layout=None, device=None,
+    pin_memory=None, non_blocking=False, memory_format=None,
+):
     # We only implement the dense strided kernel today; all other layouts fall back to PyTorch.
     if (layout is not None and layout != torch.strided) or x.layout != torch.strided:
         raise NotImplementedError(
@@ -172,4 +182,4 @@ def to_copy(
 
     if target_dtype == torch.bool:
         return _to_copy_bool_func(x, out0=out)
-    return _to_copy_func(x, out0=out)
+    return convert(x, out0=out)

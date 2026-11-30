@@ -123,6 +123,7 @@ from .special_shifted_chebyshev_polynomial_w import (
     special_shifted_chebyshev_polynomial_w,
 )
 from .tile import tile
+from .to import to_copy
 from .topk_w8a16_fp8 import topk_w8a16_fp8
 from .triangular_solve import triangular_solve, triangular_solve_out
 from .unbind_copy import unbind_copy
@@ -257,6 +258,7 @@ __all__ = [
     "special_round_out",
     "special_shifted_chebyshev_polynomial_w",
     "tile",
+    "to_copy",
     "topk_w8a16_fp8",
     "triangular_solve",
     "triangular_solve_out",
