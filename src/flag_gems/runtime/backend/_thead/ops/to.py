@@ -13,21 +13,33 @@ def _bf16_cast_kernel(src, dst, n, BLOCK: tl.constexpr):
     tl.store(dst + index, value.to(dst.dtype.element_ty), mask=index < n)
 
 
+def can_cast_storage_order(src, dst):
+    # A dense permutation covers the entire storage interval exactly once.
+    # Equal strides give each logical element the same offset in both tensors.
+    return (
+        src.numel() >= 8192
+        and src.stride() == dst.stride()
+        and torch.ops.aten.is_non_overlapping_and_dense.default(src)
+    )
+
+
 def _bf16_cast(src, *, out0):
     n = src.numel()
     if (
-        (src.dtype, out0.dtype) not in (
-            (torch.bfloat16, torch.float32), (torch.float32, torch.bfloat16)
-        )
+        (src.dtype, out0.dtype)
+        not in ((torch.bfloat16, torch.float32), (torch.float32, torch.bfloat16))
         or not 1 <= n <= 2**30
         or not src.is_cuda
         or src.device != out0.device
         or src.shape != out0.shape
-        or not src.is_contiguous()
-        or not out0.is_contiguous()
         or src.is_neg()
         or out0.is_neg()
     ):
+        return _to_copy_func(src, out0=out0)
+
+    if not (
+        src.is_contiguous() and out0.is_contiguous()
+    ) and not can_cast_storage_order(src, out0):
         return _to_copy_func(src, out0=out0)
 
     block = 4096
@@ -37,16 +49,33 @@ def _bf16_cast(src, *, out0):
         block = 512
     with torch_device_fn.device(src.device):
         _bf16_cast_kernel[(triton.cdiv(n, block),)](
-            src, out0, n, BLOCK=block, num_warps=4, num_stages=1,
+            src,
+            out0,
+            n,
+            BLOCK=block,
+            num_warps=4,
+            num_stages=1,
         )
     return out0
 
 
 def to_copy(
-    x, *, dtype=None, layout=None, device=None, pin_memory=None,
-    non_blocking=False, memory_format=None,
+    x,
+    *,
+    dtype=None,
+    layout=None,
+    device=None,
+    pin_memory=None,
+    non_blocking=False,
+    memory_format=None,
 ):
     return _to_copy_impl(
-        x, _bf16_cast, dtype=dtype, layout=layout, device=device,
-        pin_memory=pin_memory, non_blocking=non_blocking, memory_format=memory_format,
+        x,
+        _bf16_cast,
+        dtype=dtype,
+        layout=layout,
+        device=device,
+        pin_memory=pin_memory,
+        non_blocking=non_blocking,
+        memory_format=memory_format,
     )

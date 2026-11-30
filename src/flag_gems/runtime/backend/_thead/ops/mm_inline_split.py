@@ -5,6 +5,16 @@ from flag_gems.ops.tf32_precision import tf32_enabled_for_active_module
 from flag_gems.runtime import torch_device_fn
 
 
+def ieee_narrow_tiles(m, n, k, ak, bn):
+    if ak != 1:
+        return None
+    if k == 256 and n == 16 and 56_000 <= m <= 65_536:
+        return (64 if bn == 1 else 128, 16)
+    if k == 16 and n in (4, 16) and 225_000 <= m <= 327_680:
+        return (64 if bn == 1 else 128, 16)
+    return None
+
+
 def try_inline_split(a, b, out, m, n, k, parts, kernel):
     """Finish short ordered split-K products in registers on the PPU."""
     narrow = (
@@ -14,12 +24,18 @@ def try_inline_split(a, b, out, m, n, k, parts, kernel):
     )
     square = k == n == 128 and 128 <= m <= 8192
     tall = 12_000 <= m <= 13_000 and (k, n) in (
-        (3, 128), (128, 128), (128, 256), (256, 128)
+        (3, 128),
+        (128, 128),
+        (128, 256),
+        (256, 128),
     )
     wide = n == 384 and (
         (k == 768 and 192 <= m <= 1225) or (m == 768 and 960 <= k <= 1024)
     )
-    if not (narrow or square or tall or wide) or not tf32_enabled_for_active_module():
+    if not (narrow or square or tall or wide):
+        return None
+    tf32 = tf32_enabled_for_active_module()
+    if not tf32 and not narrow:
         return None
 
     # The public out variant can share storage with an input. Its two-launch
@@ -45,7 +61,11 @@ def try_inline_split(a, b, out, m, n, k, parts, kernel):
     ):
         return None
 
-    if narrow:
+    if not tf32:
+        block = ieee_narrow_tiles(m, n, k, ak, bn)
+        if block is None:
+            return None
+    elif narrow:
         if ak != 1:
             return None
         bm = 64 if k == 256 and bn != 1 else 128
@@ -70,9 +90,25 @@ def try_inline_split(a, b, out, m, n, k, parts, kernel):
         # order, then add the partial sums in ascending split order. Bounds
         # above keep even masked tile offsets within signed 32-bit range.
         kernel[grid](
-            a, b, out, m, n, k, am, ak, bk, bn, *out.stride(),
-            SPLIT_K=parts, BLOCK_M=bm, BLOCK_N=bn_tile, BLOCK_K=32,
-            ALLOW_TF32=True, B_RNE_PREPACKED=False, INDEX_64=False,
-            num_warps=4, num_stages=2,
+            a,
+            b,
+            out,
+            m,
+            n,
+            k,
+            am,
+            ak,
+            bk,
+            bn,
+            *out.stride(),
+            SPLIT_K=parts,
+            BLOCK_M=bm,
+            BLOCK_N=bn_tile,
+            BLOCK_K=32,
+            ALLOW_TF32=tf32,
+            B_RNE_PREPACKED=False,
+            INDEX_64=False,
+            num_warps=4,
+            num_stages=2,
         )
     return out
