@@ -74,6 +74,7 @@ from .gemm_utils import (
 
 from .mm_fp32 import mm as _project_mm
 from .mm_fp32 import mm_out as _project_mm_out
+from .mm_tiled_bf16 import try_tiled_bf16_mm
 
 logger = logging.getLogger(__name__)
 
@@ -2486,6 +2487,9 @@ def _dispatch_ppu_gemm(
 
 
 def _dispatch_ppu_mm(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor):
+    projected = try_tiled_bf16_mm(a, b, out)
+    if projected is not None:
+        return projected
     return _dispatch_ppu_gemm(a, b, out)
 
 

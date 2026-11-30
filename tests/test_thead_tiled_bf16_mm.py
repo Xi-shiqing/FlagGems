@@ -1,0 +1,123 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Native ATen entry points, precision against CPU FP64, and unhandled layouts."""
+
+import sys
+from contextlib import ExitStack
+from unittest.mock import patch
+
+import pytest
+import torch
+
+import flag_gems
+
+pytestmark = [
+    pytest.mark.mm,
+    pytest.mark.skipif(flag_gems.vendor_name != "thead", reason="T-Head PPU"),
+]
+
+
+@pytest.mark.parametrize(
+    "m,k,n,at,bt,out,hit",
+    [
+        (58564, 256, 256, False, True, False, True),
+        (65536, 256, 256, False, False, True, True),
+        (58564, 256, 1024, False, True, True, True),
+        (65536, 1024, 256, False, False, False, True),
+        (495616, 128, 512, False, True, False, True),
+        (524288, 512, 128, False, False, True, True),
+        (256, 58564, 256, True, False, False, True),
+        (256, 65536, 256, True, False, True, True),
+        (8, 65536, 256, True, False, True, True),
+        (512, 524288, 128, True, False, False, True),
+        (242, 384, 384, False, True, True, False),
+        (58564, 256, 192, False, True, False, False),
+        (256, 58564, 256, False, False, True, False),
+    ],
+)
+def test_mm(m, k, n, at, bt, out, hit):
+    gen = torch.Generator(device=flag_gems.device).manual_seed(118)
+
+    def source(r, c, t):
+        x = torch.randn(
+            (c, r) if t else (r, c),
+            device=flag_gems.device,
+            dtype=torch.bfloat16,
+            generator=gen,
+        )
+        return x.T if t else x
+
+    a, b = source(m, k, at), source(k, n, bt)
+    with flag_gems.use_gems(), torch.no_grad():
+        modules = [
+            q
+            for q in tuple(sys.modules.values())
+            if str(getattr(q, "__file__", "")).endswith("/_thead/ops/mm.py")
+            and hasattr(q, "try_tiled_bf16_mm")
+        ]
+        assert modules
+
+        def run():
+            if not out:
+                return torch.mm(a, b)
+            dst = torch.empty(m, n, device=a.device, dtype=a.dtype)
+            actual = torch.mm(a, b, out=dst)
+            assert actual.data_ptr() == dst.data_ptr()
+            return actual
+
+        with ExitStack() as off:
+            for mod in modules:
+                off.enter_context(
+                    patch.object(mod, "try_tiled_bf16_mm", return_value=None)
+                )
+            base = run()
+        used = []
+        with ExitStack() as on:
+            for mod in modules:
+
+                def observe(*args, fn=mod.try_tiled_bf16_mm):
+                    value = fn(*args)
+                    if value is not None:
+                        used.append(True)
+                    return value
+
+                on.enter_context(patch.object(mod, "try_tiled_bf16_mm", observe))
+            actual = run()
+            assert bool(used) == hit
+            if hit and k > 50000:
+                assert torch.equal(actual, run())
+    assert actual.dtype == base.dtype and actual.stride() == base.stride()
+    ids = torch.tensor([0, 1, m // 2, m - 1], device=a.device)
+    take = torch.tensor([0, 1, n // 2, n - 1], device=b.device)
+    gold = a[ids, :].cpu().double() @ b[:, take].cpu().double()
+    got = actual[ids[:, None], take[None, :]].cpu().double()
+    torch.testing.assert_close(got, gold, rtol=0.005, atol=0.01)
+    if k <= 1024 or not hit:
+        assert torch.equal(actual, base)
+    else:
+        err = (actual.float() - base.float()).norm() / base.float().norm()
+        assert float(err) < 0.004
+
+
+def test_tiled_mm_declines_aliases_and_strided_out():
+    from flag_gems.runtime.backend._thead.ops.mm_tiled_bf16 import try_tiled_bf16_mm
+
+    m, k = 58564, 256
+    a = torch.empty((m, k), device=flag_gems.device, dtype=torch.bfloat16)
+    b = torch.empty((k, k), device=a.device, dtype=a.dtype)
+    assert try_tiled_bf16_mm(a, b, a) is None
+    assert try_tiled_bf16_mm(a, b, None) is None
+    assert try_tiled_bf16_mm(a, b, a[:k]) is None
+    assert try_tiled_bf16_mm(a, b, a.new_empty((k, m)).T) is None

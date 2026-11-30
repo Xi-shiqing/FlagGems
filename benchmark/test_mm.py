@@ -107,3 +107,31 @@ def test_mm_out():
     )
 
     bench.run()
+
+
+class TheadTiledBf16MmBenchmark(base.Benchmark):
+    DEFAULT_SHAPE_DESC = "M, K, N, transpose A, transpose B"
+    DEFAULT_SHAPES = [
+        (58564, 256, 256, False, True),
+        (65536, 256, 256, False, False),
+        (495616, 128, 512, False, True),
+        (256, 58564, 256, True, False),
+        (8, 65536, 256, True, False),
+        (512, 524288, 128, True, False),
+    ]
+
+    def get_input_iter(self, dtype):
+        for m, k, n, left_transposed, right_transposed in self.shapes:
+            lhs_shape = (k, m) if left_transposed else (m, k)
+            rhs_shape = (n, k) if right_transposed else (k, n)
+            lhs = torch.randn(lhs_shape, dtype=dtype, device=self.device)
+            rhs = torch.randn(rhs_shape, dtype=dtype, device=self.device)
+            yield lhs.T if left_transposed else lhs, rhs.T if right_transposed else rhs
+
+
+@pytest.mark.mm
+@pytest.mark.skipif(flag_gems.vendor_name != "thead", reason="T-Head PPU")
+def test_thead_tiled_bf16_mm():
+    TheadTiledBf16MmBenchmark(
+        op_name="thead_tiled_bf16_mm", torch_op=torch.mm, dtypes=[torch.bfloat16]
+    ).run()
