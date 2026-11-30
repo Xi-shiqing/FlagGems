@@ -2305,6 +2305,13 @@ def enable(
         and "linear" not in current_work_registrar.get_all_ops()
     ):
         lib.impl("linear", linear_autocast, "AutocastCUDA")
+    if (
+        vendor_name == "thead"
+        and "add_.Tensor" in current_work_registrar.get_all_keys()
+    ):
+        from .runtime.backend._thead.ops.inplace_add import register_inplace_add
+
+        register_inplace_add(lib)
     setup_flaggems_logging(path=path, record=record, once=once)
 
 
@@ -2360,6 +2367,13 @@ def only_enable(
         full_config_by_func=FULL_CONFIG_BY_FUNC,
         lib=lib,
     )
+    if (
+        vendor_name == "thead"
+        and "add_.Tensor" in current_work_registrar.get_all_keys()
+    ):
+        from .runtime.backend._thead.ops.inplace_add import register_inplace_add
+
+        register_inplace_add(lib)
     setup_flaggems_logging(path=path, record=record, once=once)
 
 
