@@ -109,7 +109,7 @@ def test_mm_out():
     bench.run()
 
 
-class TheadTiledBf16MmBenchmark(base.Benchmark):
+class TheadTransposedMmBenchmark(base.Benchmark):
     DEFAULT_SHAPE_DESC = "M, K, N, transpose A, transpose B"
     DEFAULT_SHAPES = [
         (58564, 256, 256, False, True),
@@ -132,6 +132,28 @@ class TheadTiledBf16MmBenchmark(base.Benchmark):
 @pytest.mark.mm
 @pytest.mark.skipif(flag_gems.vendor_name != "thead", reason="T-Head PPU")
 def test_thead_tiled_bf16_mm():
-    TheadTiledBf16MmBenchmark(
+    TheadTransposedMmBenchmark(
         op_name="thead_tiled_bf16_mm", torch_op=torch.mm, dtypes=[torch.bfloat16]
     ).run()
+
+
+class TheadLongIeeeMmBenchmark(TheadTransposedMmBenchmark):
+    DEFAULT_SHAPES = [
+        (4, 231296, 16, False, True),
+        (16, 231296, 1, True, False),
+        (16, 58564, 256, True, False),
+        (16, 65536, 256, True, True),
+    ]
+
+
+@pytest.mark.mm
+@pytest.mark.skipif(flag_gems.vendor_name != "thead", reason="T-Head PPU")
+def test_thead_long_ieee_mm():
+    previous = torch.backends.cuda.matmul.allow_tf32
+    try:
+        torch.backends.cuda.matmul.allow_tf32 = False
+        TheadLongIeeeMmBenchmark(
+            op_name="thead_long_ieee_mm", torch_op=torch.mm, dtypes=[torch.float32]
+        ).run()
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = previous

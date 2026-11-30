@@ -24,6 +24,7 @@ from flag_gems.ops.tf32_precision import (
 )
 
 from .mm_inline_split import try_inline_split
+from .mm_long_ieee import try_long_ieee_mm
 from .mm_tf32_weight import try_weight_tf32
 
 CACHE_USAGE_THRESHOLD = 0.8
@@ -315,6 +316,9 @@ def get_higher_dtype(a, b):
 
 
 def general_mm(a, b, c, M, N, K):
+    result = try_long_ieee_mm(a, b, c, M, N, K)
+    if result is not None:
+        return result
     logger.debug(
         "GEMS MM, [mm scenario]: general, [shape info]: [-, %s, %s, %s](batch, M, N, K), "
         "[A column-major]: %s, [B column-major]: %s",
