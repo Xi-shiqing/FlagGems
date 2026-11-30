@@ -24,6 +24,7 @@ from flag_gems.ops.tf32_precision import (
 )
 
 from .mm_inline_split import try_inline_split
+from .mm_tf32_weight import try_weight_tf32
 
 CACHE_USAGE_THRESHOLD = 0.8
 
@@ -328,6 +329,10 @@ def general_mm(a, b, c, M, N, K):
     )
     with torch_device_fn.device(a.device):
         allow_tf32 = _allow_tf32()
+        if allow_tf32 and M == 1225:
+            result = try_weight_tf32(a, b, c, M, N, K)
+            if result is not None:
+                return result
         # Complete-model timing favors retaining the existing TF32 tiles.
         # Amortize wider FP32 blocks only with enough parallel work.
         wide = (

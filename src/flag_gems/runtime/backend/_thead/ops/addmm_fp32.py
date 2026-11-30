@@ -18,6 +18,7 @@ from flag_gems.ops.tf32_precision import (
 )
 
 from .mm_fp32 import _general_device_sms, _general_wide_plan
+from .mm_tf32_weight import try_weight_tf32
 
 logger = logging.getLogger(__name__)
 _WIDE_ENABLED = os.environ.get("FLAG_GEMS_PPU_WIDE_ADDMM", "0") != "0"
@@ -296,6 +297,10 @@ def addmm(bias, mat1, mat2, *, beta=1, alpha=1):
     )
     with torch_device_fn.device(mat1.device):
         allow_tf32 = _allow_tf32()
+        if allow_tf32 and M == 1225 and alpha == 1 and beta == 1:
+            result = try_weight_tf32(mat1, mat2, out, M, N, K, bias=bias)
+            if result is not None:
+                return result
         addmm_kernel[grid](
             mat1,
             mat2,
@@ -373,6 +378,10 @@ def addmm_out(bias, mat1, mat2, *, beta=1, alpha=1, out=None):
     )
     with torch_device_fn.device(mat1.device):
         allow_tf32 = _allow_tf32()
+        if allow_tf32 and M == 1225 and alpha == 1 and beta == 1:
+            result = try_weight_tf32(mat1, mat2, out, M, N, K, bias=bias)
+            if result is not None:
+                return result
         addmm_kernel[grid](
             mat1,
             mat2,
