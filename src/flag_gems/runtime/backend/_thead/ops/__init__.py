@@ -34,6 +34,7 @@ from .baddbmm_ import baddbmm_
 from .bmm import bmm, bmm_out
 from .cdist import _cdist_backward, _cdist_forward, cdist
 from .cholesky_inverse import cholesky_inverse
+from .clone import clone
 from .compute_linear_combination import _compute_linear_combination
 from .conv_tbc_backward import conv_tbc_backward
 from .conv_transpose1d import conv_transpose1d, conv_transpose1d_output_size
@@ -165,6 +166,7 @@ __all__ = [
     "bmm_out",
     "cdist",
     "cholesky_inverse",
+    "clone",
     "conv_tbc_backward",
     "conv_transpose1d",
     "conv_transpose1d_output_size",
