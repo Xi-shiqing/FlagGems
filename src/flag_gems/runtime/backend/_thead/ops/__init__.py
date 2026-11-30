@@ -129,6 +129,8 @@ from .triangular_solve import triangular_solve, triangular_solve_out
 from .unbind_copy import unbind_copy
 from .upsample_lanczos2d_aa_vec import _upsample_lanczos2d_aa_vec
 
+from .unique_dim import unique_dim
+
 __all__ = [
     "_adaptive_avg_pool3d_backward",
     "_cdist_backward",
@@ -265,4 +267,5 @@ __all__ = [
     "true_divide",
     "true_divide_out",
     "unbind_copy",
+    "unique_dim",
 ]
