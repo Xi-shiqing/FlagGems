@@ -15,6 +15,8 @@
 import pytest
 import torch
 
+import flag_gems
+
 from . import base, consts
 
 
@@ -24,3 +26,20 @@ def test_sum_dim():
         op_name="sum_dim", torch_op=torch.sum, dtypes=consts.FLOAT_DTYPES
     )
     bench.run()
+
+
+class PlaneSumBenchmark(base.Benchmark):
+    def set_shapes(self, shape_file_path=None):
+        self.shapes = [(1, 1807, 1807), (1, 1901, 1901)]
+
+    def get_input_iter(self, dtype):
+        for shape in self.shapes:
+            yield base.generate_tensor_input(shape, dtype, self.device), (-1, -2)
+
+
+@pytest.mark.sum_dim
+@pytest.mark.skipif(flag_gems.vendor_name != "thead", reason="T-Head plane reduction")
+def test_plane_sum():
+    PlaneSumBenchmark(
+        op_name="sum_dim", torch_op=torch.sum, dtypes=[torch.float32, torch.bool]
+    ).run()
