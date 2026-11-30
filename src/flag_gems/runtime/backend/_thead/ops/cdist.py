@@ -10,6 +10,8 @@ from flag_gems.ops.cdist import _cdist_forward as _generic_cdist_forward
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, tl_extra_shim
 
+from .cdist_3d import tiled_distance, tiled_gradient, use_tiled_l2
+
 logger = logging.getLogger(__name__)
 
 
@@ -251,6 +253,9 @@ def _cdist_pairwise(x1, x2, p, out_dtype=None):
     if features == 0:
         return torch.zeros(out_shape, device=x1.device, dtype=out_dtype)
     out = torch.empty(out_shape, device=x1.device, dtype=out_dtype)
+    if use_tiled_l2(p, points, refs, features, out.numel()):
+        tiled_distance(x1c, x2c, out, points, refs)
+        return out
     if out.numel():
         batches = out.numel() // (points * refs)
         _cdist_p_kernel[(points * refs, batches)](
@@ -290,7 +295,9 @@ def _cdist_grad_x1(grad, x1, x2, p, dist):
     points, features = x1.shape[-2:]
     refs = x2.shape[-2]
     gx1 = torch.empty_like(x1)
-    if p == 2.0:
+    if use_tiled_l2(p, points, refs, features, dist.numel()):
+        tiled_gradient(x1, x2, dist, grad, gx1, first=True)
+    elif p == 2.0:
         block_r = min(triton.next_power_of_2(refs), 64)
         _cdist_l2_grad_x1_reduce_kernel[(gx1.numel(),)](
             x1, x2, dist, grad, gx1,
@@ -335,7 +342,9 @@ def _cdist_autograd_backward(ctx, grad_out):
         if ctx.needs_input_grad[1]:
             gx2 = torch.empty_like(x2c)
             if gx2.numel():
-                if p == 2.0:
+                if use_tiled_l2(p, points, refs, features, dist.numel()):
+                    tiled_gradient(x1c, x2c, dist, grad_out, gx2, first=False)
+                elif p == 2.0:
                     block_p = min(triton.next_power_of_2(points), 64)
                     _cdist_l2_grad_x2_reduce_kernel[(gx2.numel(),)](
                         x1c, x2c, dist, grad_out, gx2,
