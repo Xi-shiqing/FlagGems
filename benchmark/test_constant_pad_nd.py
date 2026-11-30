@@ -42,3 +42,33 @@ def test_constant_pad_nd():
         dtypes=consts.FLOAT_DTYPES,
     )
     bench.run()
+
+
+class RowPaddingBenchmark(base.Benchmark):
+    def set_shapes(self, shape_file_path=None):
+        self.shapes = [
+            (4, 1901, 4, 32),
+            (4, 1807, 4, 32),
+            (4, 4, 2016, 32),
+            (4, 4, 1824, 32),
+        ]
+
+    def get_input_iter(self, dtype):
+        for shape in self.shapes:
+            x = base.generate_tensor_input(shape, dtype, self.device)
+            if shape[1] == 4:
+                pad = (-48, -67) if shape[2] == 2016 else (0, -17)
+            else:
+                x = x.transpose(1, 2)
+                pad = (48, 67) if shape[1] == 1901 else (0, 17)
+            yield x, (0, 0, *pad), 0.0
+
+
+@pytest.mark.constant_pad_nd
+@pytest.mark.skipif(flag_gems.vendor_name != "thead", reason="T-Head row padding")
+def test_row_padding():
+    RowPaddingBenchmark(
+        op_name="constant_pad_nd",
+        torch_op=torch.constant_pad_nd,
+        dtypes=[torch.float32],
+    ).run()

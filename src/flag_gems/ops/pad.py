@@ -20,6 +20,7 @@ from typing import Any, Callable, List, Mapping, Tuple
 
 import torch
 
+from flag_gems import runtime
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
 
@@ -486,6 +487,13 @@ def _pad_forward(self, pad, mode="constant", value=None):
     if value is None:
         value = 0.0
 
+    if mode == "constant" and runtime.device.vendor_name == "thead":
+        from flag_gems.runtime.backend._thead.ops import pad_rows
+
+        out = pad_rows.try_pad_rows(self, pad, value)
+        if out is not None:
+            return out
+
     pad_pairs = len(pad) // 2
 
     if mode == "reflect":
@@ -529,9 +537,7 @@ class _ConstantPadAutograd(torch.autograd.Function):
         # Reusing the stride-aware padding kernel is important because autograd
         # can supply a transposed/non-contiguous grad_output here.
         inverse_pad = tuple(-width for width in ctx.pad)
-        grad_input = _pad_forward(
-            grad_output, inverse_pad, mode="constant", value=0.0
-        )
+        grad_input = _pad_forward(grad_output, inverse_pad, mode="constant", value=0.0)
         if tuple(grad_input.shape) != ctx.input_shape:
             raise RuntimeError(
                 f"constant pad backward produced {tuple(grad_input.shape)}, "
