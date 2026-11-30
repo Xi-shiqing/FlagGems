@@ -19,6 +19,7 @@ from flag_gems.ops.tf32_precision import (
 
 from .mm_fp32 import _general_device_sms, _general_wide_plan
 from .mm_tf32_weight import try_weight_tf32
+from .addmm_row_bias import can_read_bias_row, reduce_row_bias
 
 logger = logging.getLogger(__name__)
 _WIDE_ENABLED = os.environ.get("FLAG_GEMS_PPU_WIDE_ADDMM", "0") != "0"
@@ -137,7 +138,9 @@ def addmm_kernel_h100_fp32_splitk_reduce(
 def ppu_h100_fp32_splitk_addmm(bias, mat1, mat2, out, alpha, beta, M, N, K):
     split_k = _ppu_h100_splitk_parts(M, N, K)
     assert split_k is not None
-    bias = bias.contiguous()
+    bias_row = can_read_bias_row(bias, out, split_k)
+    if not bias_row:
+        bias = bias.contiguous()
     block = 64
     partials = native_output_allocation.empty_for_overwrite(
         (split_k, M, N), device=mat1.device, dtype=torch.float32
@@ -152,6 +155,8 @@ def ppu_h100_fp32_splitk_addmm(bias, mat1, mat2, out, alpha, beta, M, N, K):
             ALLOW_TF32=_allow_tf32(),
             num_warps=4, num_stages=2,
         )
+        if bias_row:
+            return reduce_row_bias(partials, bias, out, alpha, beta)
         addmm_kernel_h100_fp32_splitk_reduce[(triton.cdiv(M * N, 256),)](
             partials, bias, out, M * N, alpha, beta,
             split_k, BLOCK=256, stride_cm=out.stride(0), stride_cn=out.stride(1),
