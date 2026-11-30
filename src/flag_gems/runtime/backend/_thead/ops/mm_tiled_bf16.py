@@ -174,6 +174,15 @@ def _split_k_mm(a, b, out, tile):
     return out
 
 
+def _narrow_output_tile(m, k, n):
+    if (k, n) == (128, 64):
+        if m in (495616, 524288):
+            return (128, 64, 32, 4, 3, 1)
+        if m in (58564, 65536):
+            return (128, 64, 64, 4, 3, 1)
+    return None
+
+
 def try_tiled_bf16_mm(a, b, out):
     if a.dtype != torch.bfloat16 or a.ndim != 2 or b.ndim != 2:
         return None
@@ -203,9 +212,15 @@ def try_tiled_bf16_mm(a, b, out):
         if a.stride() == (1, m) and b.stride() == (n, 1):
             return _split_k_mm(a, b, out, split_tile)
         return None
-    if not a.is_contiguous() or (m in (58564, 65536)) != (k in (256, 1024)):
+    if not a.is_contiguous():
         return None
     transposed = b.stride() == (1, k)
+    if transposed:
+        tile = _narrow_output_tile(m, k, n)
+        if tile is not None:
+            return _tall_mm(a, b, out, tile)
+    if (m in (58564, 65536)) != (k in (256, 1024)):
+        return None
     tile = _TALL_TILES.get((k, n, transposed))
     if tile is not None and (transposed or b.is_contiguous()):
         return _tall_mm(a, b, out, tile)
