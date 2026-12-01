@@ -2240,16 +2240,15 @@ if vendor_name == "amd":
     _FULL_CONFIG = _FULL_CONFIG + (("empty.memory_format", empty),)
 
 if vendor_name == "thead":
-    from .runtime.backend._thead.ops.sdpa_output import (
-        scaled_dot_product_attention as _thead_sdpa_output,
-    )
+    from .runtime.backend._thead.ops.sdpa_output import scaled_dot_product_attention
 
+    # Registration resolves the device kernel through the live public export.
     _FULL_CONFIG += (
         (
             "scaled_dot_product_attention",
-            _thead_sdpa_output,
+            scaled_dot_product_attention,
             None,
-            (("AutogradCUDA", _thead_sdpa_output),),
+            ("AutogradCUDA",),
         ),
     )
 

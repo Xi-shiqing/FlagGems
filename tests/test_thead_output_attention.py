@@ -111,3 +111,38 @@ def test_math_sdpa_output_preserves_masked_autograd():
         derivatives = torch.autograd.grad(actual.float().sum(), (q, k, v))
         baseline = torch.autograd.grad(expected.float().sum(), (q, k, v))
         assert all(torch.equal(a, b) for a, b in zip(derivatives, baseline))
+
+
+@pytest.mark.parametrize("mask_type", ["additive", "boolean"])
+@pytest.mark.parametrize("mode", [torch.inference_mode, torch.no_grad])
+def test_masked_public_sdpa_matches_fp64(mask_type, mode):
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+
+    gen = torch.Generator().manual_seed(5477)
+    q, k, v = (
+        torch.randn((2, length, 4, 48), generator=gen).transpose(1, 2)
+        for length in (69, 87, 87)
+    )
+    mask = torch.randn((1, 4, 69, 87), generator=gen)
+    if mask_type == "boolean":
+        mask = mask > 0
+        mask[..., -1, :] = False
+    else:
+        mask *= 0.4
+        mask[..., -1, :] = -torch.inf
+
+    scale = 0.17
+    logits = (q.double() @ k.double().mT) * scale
+    if mask_type == "boolean":
+        logits = logits.masked_fill(~mask, -torch.inf)
+    else:
+        logits = logits + mask
+    expected = logits.softmax(-1).nan_to_num() @ v.double()
+
+    with mode(), flag_gems.use_gems(), sdpa_kernel(SDPBackend.MATH):
+        args = tuple(x.to(flag_gems.device) for x in (q, k, v, mask))
+        actual = torch.nn.functional.scaled_dot_product_attention(*args, scale=scale)
+    result = actual.cpu().double()
+    assert torch.isfinite(result).all()
+    assert torch.count_nonzero(result[..., -1, :]) == 0
+    assert (result - expected).norm() / expected.norm() < 0.002
