@@ -35,6 +35,10 @@ def _tall_tile(m, k, n, transposed):
     if transposed:
         if n <= 64:
             return (128, 64, 32, 4, 3, 1)
+        # A shallow reduction can finish in one pass while two column panels
+        # share the activation tile. Avoid padding away that extra work.
+        if 96 <= k <= 128 and n >= 256 and 5 * n >= 4 * triton.cdiv(n, 256) * 256:
+            return (128, 256, 128, 8, 3, 4)
         return (128, 128, 64, 4, 3, 8)
     bn = 256 if n >= 256 else (128 if n >= 128 else 64)
     # On a row-major weight this tile loads a whole panel of output columns.

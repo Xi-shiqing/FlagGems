@@ -74,6 +74,11 @@ pytestmark = [
         (80, 87377, 112, True, True, True, False),
         (8791, 384, 192, False, True, False, False),
         (78137, 97, 193, False, False, True, False),
+        (48119, 96, 496, False, True, True, True),
+        (45301, 128, 448, False, True, False, True),
+        (71353, 112, 480, False, True, False, True),
+        (34709, 128, 256, False, True, True, True),
+        (54911, 112, 272, False, True, False, True),
     ],
 )
 def test_mm(m, k, n, at, bt, out, hit):
