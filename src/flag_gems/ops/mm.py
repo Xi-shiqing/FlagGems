@@ -427,13 +427,13 @@ def get_higher_dtype(a, b):
 
 def general_mm(a, b, c, M, N, K):
     if (
-        K >= 262144
+        (K >= 262144 or (M == 60025 and K == 256 and N in (256, 1024)))
         and a.dtype == torch.bfloat16
         and runtime.device.vendor_name == "thead"
     ):
         from flag_gems.runtime.backend._thead.ops.mm_tiled_bf16 import try_tiled_bf16_mm
 
-        result = try_tiled_bf16_mm(a, b, c, long_weights_only=True)
+        result = try_tiled_bf16_mm(a, b, c, long_weights_only=K >= 262144)
         if result is not None:
             return result
     grid = lambda META: (

@@ -235,7 +235,9 @@ def try_tiled_bf16_mm(a, b, out, *, long_weights_only=False):
     if long_weights_only and long_weight_tile is None:
         return None
     split_tile = long_weight_tile or _SPLIT_K_TILES.get(key)
-    if m not in (58564, 65536, 495616, 524288) and split_tile is None:
+    prediction_pair = m == 60025 and k == 256 and n in (256, 1024)
+    pair = m in (58564, 65536) or prediction_pair
+    if not pair and m not in (495616, 524288) and split_tile is None:
         return None
     if (
         b.shape[0] != k
@@ -262,6 +264,8 @@ def try_tiled_bf16_mm(a, b, out, *, long_weights_only=False):
                 a, b, out, split_tile, panel_grid=long_weight_tile is not None
             )
         return None
+    if prediction_pair and (a.has_names() or b.has_names() or out.has_names()):
+        return None
     if not a.is_contiguous():
         return None
     transposed = b.stride() == (1, k)
@@ -269,7 +273,7 @@ def try_tiled_bf16_mm(a, b, out, *, long_weights_only=False):
         tile = _narrow_output_tile(m, k, n)
         if tile is not None:
             return _tall_mm(a, b, out, tile)
-    if (m in (58564, 65536)) != (k in (256, 1024)):
+    if pair != (k in (256, 1024)):
         return None
     tile = _TALL_TILES.get((k, n, transposed))
     if tile is not None and (transposed or b.is_contiguous()):

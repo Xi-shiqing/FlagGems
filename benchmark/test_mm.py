@@ -112,6 +112,10 @@ def test_mm_out():
 class TheadTransposedMmBenchmark(base.Benchmark):
     DEFAULT_SHAPE_DESC = "M, K, N, transpose A, transpose B"
     DEFAULT_SHAPES = [
+        (60025, 256, 256, False, False),
+        (60025, 256, 256, False, True),
+        (60025, 256, 1024, False, False),
+        (60025, 256, 1024, False, True),
         (58564, 256, 256, False, True),
         (65536, 256, 256, False, True),
         (65536, 256, 256, False, False),

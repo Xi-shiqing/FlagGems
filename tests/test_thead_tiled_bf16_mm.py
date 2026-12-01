@@ -33,6 +33,11 @@ pytestmark = [
 @pytest.mark.parametrize(
     "m,k,n,at,bt,out,hit",
     [
+        (60025, 256, 256, False, False, False, True),
+        (60025, 256, 256, False, True, True, True),
+        (60025, 256, 1024, False, False, True, True),
+        (60025, 256, 1024, False, True, False, True),
+        (60025, 1024, 256, False, True, True, False),
         (58564, 256, 256, False, True, False, True),
         (65536, 256, 256, False, False, True, True),
         (65536, 256, 256, False, True, True, True),
@@ -115,7 +120,7 @@ def test_mm(m, k, n, at, bt, out, hit):
             assert bool(used) == hit
             if hit and k > 50000:
                 assert torch.equal(actual, run())
-        if k in (495616, 524288):
+        if k in (495616, 524288) or (m == 60025 and k == 256):
             generic = import_module("flag_gems.ops.mm")
             with patch.object(
                 tiled, "try_tiled_bf16_mm", wraps=tiled.try_tiled_bf16_mm
@@ -128,7 +133,7 @@ def test_mm(m, k, n, at, bt, out, hit):
                     direct = generic.mm(a, b)
                 if hit:
                     route.assert_called_once()
-                    assert route.call_args.kwargs == {"long_weights_only": True}
+                    assert route.call_args.kwargs == {"long_weights_only": k >= 262144}
             assert torch.equal(direct, actual)
     assert actual.dtype == base.dtype and actual.stride() == base.stride()
     ids = torch.tensor([0, 1, m // 2, m - 1], device=a.device)
