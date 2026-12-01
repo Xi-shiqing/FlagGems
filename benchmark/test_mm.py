@@ -133,6 +133,10 @@ class TheadTransposedMmBenchmark(base.Benchmark):
         (64, 524288, 128, True, False),
         (512, 495616, 128, True, False),
         (512, 524288, 128, True, False),
+        (270119, 208, 176, False, True),
+        (393401, 144, 352, False, False),
+        (97, 401399, 193, True, False),
+        (8791, 384, 192, False, False),
     ]
 
     def get_input_iter(self, dtype):

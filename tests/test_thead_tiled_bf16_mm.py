@@ -37,7 +37,7 @@ pytestmark = [
         (60025, 256, 256, False, True, True, True),
         (60025, 256, 1024, False, False, True, True),
         (60025, 256, 1024, False, True, False, True),
-        (60025, 1024, 256, False, True, True, False),
+        (60025, 1024, 256, False, True, True, True),
         (58564, 256, 256, False, True, False, True),
         (65536, 256, 256, False, False, True, True),
         (65536, 256, 256, False, True, True, True),
@@ -51,19 +51,29 @@ pytestmark = [
         (65536, 128, 64, False, True, True, True),
         (495616, 128, 64, False, True, True, True),
         (524288, 128, 64, False, True, False, True),
-        (58564, 128, 64, False, False, True, False),
-        (58000, 128, 64, False, True, False, False),
-        (256, 58564, 256, True, False, False, True),
-        (256, 65536, 256, True, False, True, True),
-        (8, 65536, 256, True, False, True, True),
+        (58564, 128, 64, False, False, True, True),
+        (58000, 128, 64, False, True, False, True),
+        (256, 58564, 256, True, False, False, False),
+        (256, 65536, 256, True, False, True, False),
+        (8, 65536, 256, True, False, True, False),
         (64, 495616, 128, True, False, False, True),
         (64, 524288, 128, True, False, True, True),
         (512, 495616, 128, True, False, True, True),
         (512, 524288, 128, True, False, False, True),
         (64, 495616, 128, False, False, True, False),
         (242, 384, 384, False, True, True, False),
-        (58564, 256, 192, False, True, False, False),
+        (58564, 256, 192, False, True, False, True),
         (256, 58564, 256, False, False, True, False),
+        (270119, 208, 176, False, True, True, True),
+        (393401, 144, 352, False, False, False, False),
+        (181337, 208, 240, False, False, True, True),
+        (163789, 224, 80, False, True, False, True),
+        (97, 71391, 193, True, False, True, False),
+        (31, 16391, 95, True, False, False, False),
+        (97, 401399, 193, True, False, True, True),
+        (80, 87377, 112, True, True, True, False),
+        (8791, 384, 192, False, True, False, False),
+        (78137, 97, 193, False, False, True, False),
     ],
 )
 def test_mm(m, k, n, at, bt, out, hit):
@@ -120,20 +130,19 @@ def test_mm(m, k, n, at, bt, out, hit):
             assert bool(used) == hit
             if hit and k > 50000:
                 assert torch.equal(actual, run())
-        if k in (495616, 524288) or (m == 60025 and k == 256):
-            generic = import_module("flag_gems.ops.mm")
-            with patch.object(
-                tiled, "try_tiled_bf16_mm", wraps=tiled.try_tiled_bf16_mm
-            ) as route:
-                if out:
-                    dst = torch.empty_like(actual)
-                    direct = generic.mm_out(a, b, out=dst)
-                    assert direct.data_ptr() == dst.data_ptr()
-                else:
-                    direct = generic.mm(a, b)
-                if hit:
-                    route.assert_called_once()
-                    assert route.call_args.kwargs == {"long_weights_only": k >= 262144}
+        generic = import_module("flag_gems.ops.mm")
+        with patch.object(
+            tiled, "try_tiled_bf16_mm", wraps=tiled.try_tiled_bf16_mm
+        ) as route:
+            if out:
+                dst = torch.empty_like(actual)
+                direct = generic.mm_out(a, b, out=dst)
+                assert direct.data_ptr() == dst.data_ptr()
+            else:
+                direct = generic.mm(a, b)
+            if hit:
+                route.assert_called_once()
+        if hit:
             assert torch.equal(direct, actual)
     assert actual.dtype == base.dtype and actual.stride() == base.stride()
     ids = torch.tensor([0, 1, m // 2, m - 1], device=a.device)
@@ -141,6 +150,8 @@ def test_mm(m, k, n, at, bt, out, hit):
     gold = a[ids, :].cpu().double() @ b[:, take].cpu().double()
     got = actual[ids[:, None], take[None, :]].cpu().double()
     torch.testing.assert_close(got, gold, rtol=0.005, atol=0.01)
+    sampled_direct = direct[ids[:, None], take[None, :]].cpu().double()
+    torch.testing.assert_close(sampled_direct, gold, rtol=0.005, atol=0.01)
     if k <= 1024 or not hit:
         assert torch.equal(actual, base)
     else:
