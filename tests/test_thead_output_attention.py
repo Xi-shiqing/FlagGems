@@ -46,6 +46,36 @@ def test_math_sdpa_output_and_weights(rows, cols, head_dim):
     assert (actual.cpu().double() - expected).norm() / expected.norm() < 0.006
 
 
+def test_output_sdpa_wide_queries_with_uneven_tail():
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+
+    device = torch.device(flag_gems.device)
+    units = torch.cuda.get_device_properties(device).multi_processor_count
+    heads, dim, cols = 4, 48, 257
+    rows = 128 * ((2 * units + heads - 1) // heads) + 7
+    gen = torch.Generator(device=device).manual_seed(473)
+    q, k, v = (
+        torch.randn(
+            (1, n, heads, dim), device=device, dtype=torch.bfloat16, generator=gen
+        ).transpose(1, 2)
+        for n in (rows, cols, cols)
+    )
+    mod = import_module("flag_gems.runtime.backend._thead.ops.sdpa_output")
+    with (
+        flag_gems.use_gems(),
+        sdpa_kernel(SDPBackend.MATH),
+        patch.object(mod, "_MIN_WEIGHT_BYTES", 1),
+        patch.object(mod, "_stream_output", wraps=mod._stream_output) as traced,
+    ):
+        out = torch.nn.functional.scaled_dot_product_attention(q, k, v)
+        assert traced.call_count == 1
+    chosen = [0, 127, 128, rows // 2, rows - 1]
+    qc = q[:, :, chosen].cpu().double()
+    expected = ((qc @ k.cpu().double().mT) * dim**-0.5).softmax(-1) @ v.cpu().double()
+    actual = out[:, :, chosen].cpu().double()
+    assert (actual - expected).norm() / expected.norm() < 0.006
+
+
 def test_math_sdpa_output_preserves_masked_autograd():
     from torch.nn.attention import SDPBackend, sdpa_kernel
 

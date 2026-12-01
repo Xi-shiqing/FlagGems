@@ -17,10 +17,15 @@ def _fits_offset(tensor):
 def _stream_output(query, key, value, scale):
     batch, heads, rows, dim = query.shape
     cols = key.size(2)
+    # Reuse keys and values across more queries when at least two waves of
+    # independent blocks remain to fill the device.
+    units = torch.cuda.get_device_properties(query.device).multi_processor_count
+    wide = dim <= 64 and triton.cdiv(rows, 128) * batch * heads >= 2 * units
+    block_m = 128 if wide else 32
     out = torch.empty_like(query)
     unused_strides = (0, 0, 0, 0)
     with torch_device_fn.device(query.device):
-        _sdpa_math_kernel[triton.cdiv(rows, 32), batch * heads](
+        _sdpa_math_kernel[triton.cdiv(rows, block_m), batch * heads](
             query,
             key,
             value,
@@ -39,7 +44,7 @@ def _stream_output(query, key, value, scale):
             HEADS=heads,
             HEAD_DIM=dim,
             BLOCK_D=triton.next_power_of_2(dim),
-            BLOCK_M=32,
+            BLOCK_M=block_m,
             BLOCK_N=32,
             IS_CAUSAL=False,
             HAS_ATTN_MASK=False,
