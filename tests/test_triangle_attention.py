@@ -7,9 +7,11 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _inputs(dtype: torch.dtype, d: int, *, noncontiguous: bool = False):
+def _inputs(
+    dtype: torch.dtype, d: int, *, noncontiguous: bool = False, length: int = 17
+):
     torch.manual_seed(20260812 + d)
-    shape = (1, 2, 17, 2, d)
+    shape = (1, 2, length, 2, d)
 
     def make(scale: float) -> torch.Tensor:
         width = d * (2 if noncontiguous else 1)
@@ -17,27 +19,27 @@ def _inputs(dtype: torch.dtype, d: int, *, noncontiguous: bool = False):
         return value[..., ::2] if noncontiguous else value
 
     q, k, v = make(0.15), make(0.15), make(0.20)
-    bias1_width = 34 if noncontiguous else 17
+    bias1_width = 2 * length if noncontiguous else length
     bias1 = torch.zeros((1, 2, 1, 1, bias1_width), device="cuda")
     if noncontiguous:
         bias1 = bias1[..., ::2]
     bias1[..., -2:] = -1.0e4
-    bias2_width = 34 if noncontiguous else 17
-    bias2 = torch.randn((1, 1, 2, 17, bias2_width), device="cuda") * 0.05
+    bias2_width = 2 * length if noncontiguous else length
+    bias2 = torch.randn((1, 1, 2, length, bias2_width), device="cuda") * 0.05
     if noncontiguous:
         bias2 = bias2[..., ::2]
     upstream = torch.randn_like(q) * 0.10
     return q, k, v, bias1, bias2, upstream
 
 
-def _reference(q, k, v, bias1, bias2, upstream):
+def _reference(q, k, v, bias1, bias2, upstream, scale=1.0):
     inputs = [
         value.detach().cpu().double().requires_grad_(True) for value in (q, k, v)
     ]
     q64, k64, v64 = inputs
     bias264 = bias2.detach().cpu().double().requires_grad_(True)
     scores = torch.einsum("bnqhd,bnkhd->bnhqk", q64, k64)
-    probability = torch.softmax(scores + bias1.cpu().double() + bias264, dim=-1)
+    probability = torch.softmax(scores * scale + bias1.cpu().double() + bias264, dim=-1)
     output = torch.einsum("bnhqk,bnkhd->bnqhd", probability, v64)
     grads = torch.autograd.grad(output, (*inputs, bias264), upstream.cpu().double())
     return output, grads
@@ -75,6 +77,20 @@ def test_forward_backward_matches_fp64_reference(dtype, d, atol):
     torch.testing.assert_close(output.cpu().double(), reference_out, atol=atol, rtol=0)
     for got, expected in zip(grads, reference_grads, strict=True):
         torch.testing.assert_close(got.cpu().double(), expected, atol=atol, rtol=0)
+
+
+@pytest.mark.parametrize(("length", "scale"), ((129, 1.0), (257, 32**-0.5)))
+def test_bf16_uneven_query_tiles_match_fp64(length, scale):
+    from flag_gems.ops.triangle_attention import triangle_attention
+
+    q, k, v, b1, b2, upstream = _inputs(torch.bfloat16, 32, length=length)
+    ref, ref_grads = _reference(q, k, v, b1, b2, upstream, scale)
+    q, k, v, b2 = (x.requires_grad_() for x in (q, k, v, b2))
+    out = triangle_attention(q, k, v, b1, b2, scale=scale)
+    grads = torch.autograd.grad(out, (q, k, v, b2), upstream)
+    torch.testing.assert_close(out.cpu().double(), ref, atol=6e-3, rtol=0)
+    for result, expected in zip(grads, ref_grads, strict=True):
+        torch.testing.assert_close(result.cpu().double(), expected, atol=6e-3, rtol=0)
 
 
 @pytest.mark.parametrize(

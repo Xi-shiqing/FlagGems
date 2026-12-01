@@ -419,6 +419,7 @@ def post_layer_norm_residual_heur_tile_m(args):
 
 
 HEURISTICS_CONFIGS = {
+    "triangle_attention": {"BF16_QUERY_TILE": 64},
     "argmax_non_inner": {
         "TILE_K": argmax_heur_tile_k,
         "TILE_N": argmax_heur_tile_n_non_inner,

@@ -324,6 +324,7 @@ def rand_heur_num_warps(args):
 
 # Register all heuristics configurations for PPU
 HEURISTICS_CONFIGS = {
+    "triangle_attention": {"BF16_QUERY_TILE": 32},
     "argmax": {
         "BLOCK_M": argmax_heur_block_m,
         "BLOCK_N": argmax_heur_block_n,

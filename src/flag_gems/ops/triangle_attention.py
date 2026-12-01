@@ -24,6 +24,9 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import get_heuristic_config
+
+_BF16_QUERY_TILE = get_heuristic_config("triangle_attention")["BF16_QUERY_TILE"]
 
 _PHYSICAL_FORWARD_CALLS = 0
 _PHYSICAL_BACKWARD_CALLS = 0
@@ -72,6 +75,14 @@ atexit.register(_write_trace)
 
 
 @triton.jit
+def _scaled_qk_with_bias(q, k, bias, scale: tl.constexpr, precision: tl.constexpr):
+    if scale == 1.0:
+        return tl.dot(q, tl.trans(k), bias, input_precision=precision)
+    dot = tl.dot(q, tl.trans(k), input_precision=precision)
+    return dot * scale + bias
+
+
+@triton.jit
 def _streaming_triangle_attention_fwd_ieee_v1(
     q_ptr,
     k_ptr,
@@ -90,6 +101,7 @@ def _streaming_triangle_attention_fwd_ieee_v1(
     bias_seeded_qk: tl.constexpr,
     qk_allow_tf32: tl.constexpr,
     pv_allow_tf32: tl.constexpr,
+    scale: tl.constexpr,
 ):
     start_m = tl.program_id(0) * block_m
     h = tl.program_id(1)
@@ -163,15 +175,10 @@ def _streaming_triangle_attention_fwd_ieee_v1(
             # The biases seed the FP32 dot accumulator when this mode is
             # explicitly requested by the caller.
             scores = bias1.to(tl.float32) + bias2.to(tl.float32)
-            scores = tl.dot(
-                q,
-                tl.trans(k),
-                scores,
-                input_precision=qk_precision,
-            )
+            scores = _scaled_qk_with_bias(q, k, scores, scale, qk_precision)
         else:
             scores = tl.dot(q, tl.trans(k), input_precision=qk_precision)
-            scores = scores + bias1 + bias2
+            scores = scores * scale + bias1 + bias2
         scores = scores * 1.4426950408889634
         scores = tl.where(valid_scores, scores, -1.0e9)
         m_ij = tl.maximum(tl.max(scores, axis=1), m_i)
@@ -214,6 +221,7 @@ def _streaming_triangle_attention_bwd_dq_v1(
     qk_precision_mode: tl.constexpr,
     pv_precision_mode: tl.constexpr,
     store_ds_scratch: tl.constexpr,
+    scale: tl.constexpr,
 ):
     input_dtype = q_ptr.dtype.element_ty
     qk_precision: tl.constexpr = (
@@ -266,7 +274,7 @@ def _streaming_triangle_attention_bwd_dq_v1(
         bias2_offsets = bias2_base + offs_m[:, None] * s_size + offs_n[None, :]
         bias2 = tl.load(bias2_ptr + bias2_offsets, mask=valid_scores, other=0.0)
         scores = bias1.to(tl.float32) + bias2.to(tl.float32)
-        scores = tl.dot(q, tl.trans(k), scores, input_precision=qk_precision)
+        scores = _scaled_qk_with_bias(q, k, scores, scale, qk_precision)
         scores = scores * 1.4426950408889634
         p = tl.exp2(scores - lse[:, None])
         p = tl.where(valid_scores, p, 0.0)
@@ -282,7 +290,7 @@ def _streaming_triangle_attention_bwd_dq_v1(
             tl.store(ds_scratch_ptr + ds_offsets, ds, mask=valid_scores)
         dq = tl.dot(ds.to(input_dtype), k, dq, input_precision=qk_precision)
 
-    tl.store(dq_ptr + q_offsets, dq, mask=valid_m[:, None])
+    tl.store(dq_ptr + q_offsets, dq * scale, mask=valid_m[:, None])
 
 
 @triton.jit
@@ -305,6 +313,7 @@ def _streaming_triangle_attention_bwd_dkdv_v1(
     block_n: tl.constexpr,
     qk_precision_mode: tl.constexpr,
     pv_precision_mode: tl.constexpr,
+    scale: tl.constexpr,
 ):
     input_dtype = q_ptr.dtype.element_ty
     qk_precision: tl.constexpr = (
@@ -354,7 +363,7 @@ def _streaming_triangle_attention_bwd_dkdv_v1(
         bias2_offsets = bias2_base + offs_m[:, None] * s_size + offs_n[None, :]
         bias2 = tl.load(bias2_ptr + bias2_offsets, mask=valid_scores, other=0.0)
         scores = bias1.to(tl.float32) + bias2.to(tl.float32)
-        scores = tl.dot(q, tl.trans(k), scores, input_precision=qk_precision)
+        scores = _scaled_qk_with_bias(q, k, scores, scale, qk_precision)
         scores = scores * 1.4426950408889634
         p = tl.exp2(scores - lse[:, None])
         p = tl.where(valid_scores, p, 0.0)
@@ -367,7 +376,7 @@ def _streaming_triangle_attention_bwd_dkdv_v1(
             tl.trans(p.to(input_dtype)), do, dv, input_precision=pv_precision
         )
 
-    tl.store(dk_ptr + kv_offsets, dk, mask=valid_n[:, None])
+    tl.store(dk_ptr + kv_offsets, dk * scale, mask=valid_n[:, None])
     tl.store(dv_ptr + kv_offsets, dv, mask=valid_n[:, None])
 
 
@@ -383,6 +392,7 @@ def _streaming_triangle_attention_bwd_dk_from_ds_v1(
     block_m: tl.constexpr,
     block_n: tl.constexpr,
     qk_precision_mode: tl.constexpr,
+    scale: tl.constexpr,
 ):
     """Accumulate dK from dS saved by the dQ kernel."""
     input_dtype = q_ptr.dtype.element_ty
@@ -421,7 +431,7 @@ def _streaming_triangle_attention_bwd_dk_from_ds_v1(
             tl.trans(ds.to(input_dtype)), q, dk, input_precision=qk_precision
         )
 
-    tl.store(dk_ptr + kv_offsets, dk, mask=valid_n[:, None])
+    tl.store(dk_ptr + kv_offsets, dk * scale, mask=valid_n[:, None])
 
 
 @triton.jit
@@ -441,6 +451,7 @@ def _streaming_triangle_attention_bwd_dv_v1(
     block_n: tl.constexpr,
     qk_precision_mode: tl.constexpr,
     pv_precision_mode: tl.constexpr,
+    scale: tl.constexpr,
 ):
     """Recompute probabilities and accumulate dV without the dP/dS path."""
     input_dtype = q_ptr.dtype.element_ty
@@ -488,7 +499,7 @@ def _streaming_triangle_attention_bwd_dv_v1(
         bias2_offsets = bias2_base + offs_m[:, None] * s_size + offs_n[None, :]
         bias2 = tl.load(bias2_ptr + bias2_offsets, mask=valid_scores, other=0.0)
         scores = bias1.to(tl.float32) + bias2.to(tl.float32)
-        scores = tl.dot(q, tl.trans(k), scores, input_precision=qk_precision)
+        scores = _scaled_qk_with_bias(q, k, scores, scale, qk_precision)
         scores = scores * 1.4426950408889634
         p = tl.exp2(scores - lse[:, None])
         p = tl.where(valid_scores, p, 0.0)
@@ -518,6 +529,7 @@ def _streaming_triangle_attention_bwd_dbias2_v1(
     block_n: tl.constexpr,
     qk_precision_mode: tl.constexpr,
     pv_precision_mode: tl.constexpr,
+    scale: tl.constexpr,
 ):
     qk_precision: tl.constexpr = (
         "tf32x3"
@@ -564,7 +576,7 @@ def _streaming_triangle_attention_bwd_dbias2_v1(
             other=-1.0e9,
         )
         scores = bias1.to(tl.float32) + bias2.to(tl.float32)
-        scores = tl.dot(q, tl.trans(k), scores, input_precision=qk_precision)
+        scores = _scaled_qk_with_bias(q, k, scores, scale, qk_precision)
         scores = scores * 1.4426950408889634
         p = tl.exp2(scores - lse[:, None])
         p = tl.where(valid_scores, p, 0.0)
@@ -670,10 +682,11 @@ def _triangle_attention_forward(
     bias1: torch.Tensor,
     bias2: torch.Tensor,
     precision: str,
+    scale: float = 1.0,
 ) -> torch.Tensor:
     """Run the validated streaming inference kernel."""
     out, _ = _streaming_triangle_attention_forward_impl(
-        q, k, v, bias1, bias2, precision=precision, save_lse=False
+        q, k, v, bias1, bias2, precision=precision, save_lse=False, scale=scale
     )
     return out
 
@@ -685,10 +698,11 @@ def _triangle_attention_forward_with_lse(
     bias1: torch.Tensor,
     bias2: torch.Tensor,
     precision: str,
+    scale: float = 1.0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run training forward and save one base-2 LSE value per query row."""
     out, lse = _streaming_triangle_attention_forward_impl(
-        q, k, v, bias1, bias2, precision=precision, save_lse=True
+        q, k, v, bias1, bias2, precision=precision, save_lse=True, scale=scale
     )
     assert lse is not None
     return out, lse
@@ -703,6 +717,7 @@ def _streaming_triangle_attention_forward_impl(
     *,
     precision: str,
     save_lse: bool,
+    scale: float = 1.0,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     support_error = _bnshd_triangle_attention_support_error(q, k, v, bias1, bias2)
     if support_error is not None:
@@ -720,23 +735,16 @@ def _streaming_triangle_attention_forward_impl(
         if save_lse
         else None
     )
-    # Select a shape/precision schedule only.  The implementation must not
-    # change semantics or tile choices by matching a vendor/device name:
-    # the same inputs receive the same schedule on every CUDA-compatible
-    # FlagOS backend.  The thresholds describe the tensor program, not a
-    # particular accelerator.
+    # The backend may select a query tile. Key reduction and arithmetic stay fixed.
     block_m, block_n, num_warps, num_stages = 32, 32, 1, 1
     tf32_mode = _validate_precision(q, precision)
-    # The larger reduction geometry benefits from a wider query tile on all
-    # backends.  Precision modes alter only the dot-product precision, not
-    # the device-specific schedule.
     if tf32_mode == "pv":
         block_m, block_n, num_warps, num_stages = 128, 32, 4, 1
     elif tf32_mode != "none":
         block_m, block_n, num_warps, num_stages = 64, 32, 4, 1
     elif d == 32 and s >= 128:
-        # Shape-only specialization: no vendor/device check.
-        block_m, block_n, num_warps, num_stages = 64, 32, 2, 1
+        block_m = _BF16_QUERY_TILE if q.dtype == torch.bfloat16 else 64
+        block_n, num_warps, num_stages = 32, 2, 1
     # Match the reference decomposition on every backend: the FP32 dot
     # accumulator is seeded with the additive biases before QK is accumulated.
     # This is an algorithmic ordering choice, not a vendor/device heuristic.
@@ -754,6 +762,7 @@ def _streaming_triangle_attention_forward_impl(
         n_size=n,
         s_size=s,
         n_heads=h,
+        scale=scale,
         head_dim=d,
         block_m=block_m,
         block_n=block_n,
@@ -794,6 +803,7 @@ def _triangle_attention_backward(
     lse: torch.Tensor,
     do: torch.Tensor,
     precision: str,
+    scale: float = 1.0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Recompute attention tiles and return dQ/dK/dV/dBias2."""
     support_error = _bnshd_triangle_attention_support_error(q, k, v, bias1, bias2)
@@ -911,6 +921,7 @@ def _triangle_attention_backward(
         n_size=n,
         s_size=s,
         n_heads=h,
+        scale=scale,
         head_dim=d,
         block_m=dq_block_m,
         block_n=dq_block_n,
@@ -929,6 +940,7 @@ def _triangle_attention_backward(
             n_size=n,
             s_size=s,
             n_heads=h,
+            scale=scale,
             head_dim=d,
             block_m=dkdv_block_m,
             block_n=dkdv_block_n,
@@ -947,6 +959,7 @@ def _triangle_attention_backward(
             n_size=n,
             s_size=s,
             n_heads=h,
+            scale=scale,
             head_dim=d,
             block_m=dkdv_block_m,
             block_n=dkdv_block_n,
@@ -970,6 +983,7 @@ def _triangle_attention_backward(
             n_size=n,
             s_size=s,
             n_heads=h,
+            scale=scale,
             head_dim=d,
             block_m=dkdv_block_m,
             block_n=dkdv_block_n,
@@ -1009,6 +1023,7 @@ def _triangle_attention_backward(
             n_size=n,
             s_size=s,
             n_heads=h,
+            scale=scale,
             head_dim=d,
             block_m=dbias_block_m,
             block_n=dbias_block_n,
@@ -1076,6 +1091,7 @@ class _TriangleAttentionFunction(torch.autograd.Function):
         bias1: torch.Tensor,
         bias2: torch.Tensor,
         precision: str,
+        scale: float,
     ) -> torch.Tensor:
         if ctx.needs_input_grad[3]:
             raise RuntimeError(
@@ -1088,13 +1104,14 @@ class _TriangleAttentionFunction(torch.autograd.Function):
         _validate_precision(q, precision)
         needs_backward = any(ctx.needs_input_grad[i] for i in (0, 1, 2, 4))
         ctx.precision = precision
+        ctx.scale = scale
         if needs_backward:
             out, lse = _triangle_attention_forward_with_lse(
-                q, k, v, bias1, bias2, precision
+                q, k, v, bias1, bias2, precision, scale
             )
             ctx.save_for_backward(q, k, v, bias1, bias2, out, lse)
             return out
-        return _triangle_attention_forward(q, k, v, bias1, bias2, precision)
+        return _triangle_attention_forward(q, k, v, bias1, bias2, precision, scale)
 
     @staticmethod
     @torch.autograd.function.once_differentiable
@@ -1110,8 +1127,9 @@ class _TriangleAttentionFunction(torch.autograd.Function):
             lse,
             grad_output,
             ctx.precision,
+            ctx.scale,
         )
-        return dq, dk, dv, None, dbias2, None
+        return dq, dk, dv, None, dbias2, None, None
 
 
 def triangle_attention(
@@ -1123,6 +1141,7 @@ def triangle_attention(
     *,
     precision: str = "ieee",
     layout: str = "BNSHD",
+    scale: float = 1.0,
 ) -> torch.Tensor:
     """Compute streaming Triangle Attention without materializing S-by-S scores.
 
@@ -1130,7 +1149,8 @@ def triangle_attention(
     head_dim)``. ``BNHSD`` inputs swap the sequence and heads axes. ``bias1``
     is a non-learnable additive mask with shape ``(B, N, 1, 1, S)`` and
     ``bias2`` has shape ``(B, 1, H, S, S)``. First-order gradients are
-    implemented for Q, K, V and bias2; unsupported inputs fail without fallback.
+    implemented for Q, K, V and bias2. Scale multiplies the accumulated QK
+    dot product before adding either bias; unsupported inputs fail without fallback.
     """
     q, k, v, transpose_output = _normalize_layout(q, k, v, layout)
     error = triangle_attention_support_error(
@@ -1138,7 +1158,7 @@ def triangle_attention(
     )
     if error is not None:
         raise ValueError(error)
-    out = _TriangleAttentionFunction.apply(q, k, v, bias1, bias2, precision)
+    out = _TriangleAttentionFunction.apply(q, k, v, bias1, bias2, precision, float(scale))
     return out.permute(0, 1, 3, 2, 4) if transpose_output else out
 
 
