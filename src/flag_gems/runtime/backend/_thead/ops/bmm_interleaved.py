@@ -35,32 +35,111 @@ def _physical_layout(t):
 
 
 @triton.jit
-def _pack_planes(
+def _pack_plane(
     src,
     dst,
-    positions: tl.constexpr,
-    batch,
+    tile,
+    chan,
+    width,
+    rows: tl.constexpr,
+    cols: tl.constexpr,
+    packed_rows: tl.constexpr,
+    leading: tl.constexpr,
     pitch: tl.constexpr,
-    ROWS: tl.constexpr,
-    CHANNELS: tl.constexpr,
+    positions: tl.constexpr,
+    channels: tl.constexpr,
 ):
-    pos = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
-    chan = tl.program_id(1) * CHANNELS + tl.arange(0, CHANNELS)
-    valid = (pos[:, None] < positions) & (chan[None, :] < batch)
-    tile = tl.load(src + pos[:, None] * pitch + chan[None, :], valid, other=0)
+    pos = tile * positions + tl.arange(0, positions)
+    lane = chan * channels + tl.arange(0, channels)
+    if cols == leading:
+        index = pos
+        valid = pos < rows * cols
+    else:
+        row = pos // leading
+        col = pos % leading
+        index = row * cols + col
+        valid = (row < rows) & (col < cols)
+    value = tl.load(
+        src + index[:, None] * pitch + lane[None, :],
+        valid[:, None] & (lane[None, :] < width),
+        other=0,
+    )
+    dest = lane[:, None] * (packed_rows * leading) + pos[None, :]
     tl.store(
-        dst + chan[:, None] * positions + pos[None, :], tl.trans(tile), tl.trans(valid)
+        dst + dest,
+        tl.trans(value),
+        (lane[:, None] < width) & (pos[None, :] < packed_rows * leading),
     )
 
 
-def _pack(t, buf, layout):
-    rows, cols, pitch, transposed = layout
-    batch = t.size(0)
-    dst = buf[:batch]
-    _pack_planes[(triton.cdiv(rows * cols, 64), triton.cdiv(batch, 32))](
-        t, dst, rows * cols, batch, pitch, 64, 32, num_warps=4
+@triton.jit
+def _pack_operands(
+    a,
+    b,
+    lhs,
+    rhs,
+    width,
+    left: tl.constexpr,
+    right: tl.constexpr,
+    lhs_shape: tl.constexpr,
+    rhs_shape: tl.constexpr,
+    split: tl.constexpr,
+    positions: tl.constexpr,
+    channels: tl.constexpr,
+):
+    tile = tl.program_id(0)
+    chan = tl.program_id(1)
+    if tile < split:
+        _pack_plane(
+            a,
+            lhs,
+            tile,
+            chan,
+            width,
+            left[0],
+            left[1],
+            lhs_shape[0],
+            lhs_shape[1],
+            left[2],
+            positions,
+            channels,
+        )
+    else:
+        _pack_plane(
+            b,
+            rhs,
+            tile - split,
+            chan,
+            width,
+            right[0],
+            right[1],
+            rhs_shape[0],
+            rhs_shape[1],
+            right[2],
+            positions,
+            channels,
+        )
+
+
+def _pack(a, b, lhs, rhs, left, right):
+    width = a.size(0)
+    left_tiles = triton.cdiv(lhs.size(1) * lhs.size(2), 64)
+    right_tiles = triton.cdiv(rhs.size(1) * rhs.size(2), 64)
+    _pack_operands[(left_tiles + right_tiles, triton.cdiv(width, 32))](
+        a,
+        b,
+        lhs,
+        rhs,
+        width,
+        left[:3],
+        right[:3],
+        tuple(lhs.shape[1:]),
+        tuple(rhs.shape[1:]),
+        left_tiles,
+        64,
+        32,
+        num_warps=4,
     )
-    return dst.mT if transposed else dst
 
 
 def try_interleaved_bf16_bmm(a, b, out, kernel, *, check_overlap=False):
@@ -100,7 +179,19 @@ def try_interleaved_bf16_bmm(a, b, out, kernel, *, check_overlap=False):
         >= 2**31
     ):
         return None
-    group = min(batch, _WORKSPACE_BYTES // (a.element_size() * (m * k + k * n)))
+    # Align the reduction dimension for transposed weights. Padding is kept
+    # only when its storage cost is small relative to the original planes.
+    lhs_shape, rhs_shape = left[:2], right[:2]
+    depth = k
+    elements = m * k + k * n
+    if right[3] and k % 32:
+        mp, kp, np = (triton.cdiv(v, 32) * 32 for v in (m, k, n))
+        padded = (mp + np) * kp
+        if 4 * padded <= 5 * elements and padded * a.element_size() <= _WORKSPACE_BYTES:
+            lhs_shape = (kp, mp) if left[3] else (mp, kp)
+            rhs_shape = (np, kp)
+            elements, depth = padded, kp
+    group = min(batch, _WORKSPACE_BYTES // (a.element_size() * elements))
     if group == 0:
         return None
     if group < batch and group >= 32:
@@ -114,12 +205,13 @@ def try_interleaved_bf16_bmm(a, b, out, kernel, *, check_overlap=False):
     tile_m = 128
     tile_n = 64 if right[3] else 128
     with torch_device_fn.device(a.device):
-        lhs = a.new_empty((group, *left[:2]))
-        rhs = b.new_empty((group, *right[:2]))
+        lhs = a.new_empty((group, *lhs_shape))
+        rhs = b.new_empty((group, *rhs_shape))
+        x = lhs.mT if left[3] else lhs
+        y = rhs.mT if right[3] else rhs
         for start in range(0, batch, group):
             stop = min(start + group, batch)
-            x = _pack(a[start:stop], lhs, left)
-            y = _pack(b[start:stop], rhs, right)
+            _pack(a[start:stop], b[start:stop], lhs, rhs, left, right)
             dest = target[start:stop]
             kernel[triton.cdiv(m, tile_m), triton.cdiv(n, tile_n), stop - start](
                 x,
@@ -127,7 +219,7 @@ def try_interleaved_bf16_bmm(a, b, out, kernel, *, check_overlap=False):
                 dest,
                 m,
                 n,
-                k,
+                depth,
                 *x.stride(),
                 *y.stride(),
                 *dest.stride(),
@@ -137,7 +229,7 @@ def try_interleaved_bf16_bmm(a, b, out, kernel, *, check_overlap=False):
                 GROUP_M=1,
                 DIVISIBLE_M=m % tile_m == 0,
                 DIVISIBLE_N=n % tile_n == 0,
-                DIVISIBLE_K=k % 32 == 0,
+                DIVISIBLE_K=depth % 32 == 0,
                 IS_FP64=False,
                 num_warps=8,
                 num_stages=3,

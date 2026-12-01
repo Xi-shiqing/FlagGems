@@ -61,7 +61,14 @@ def test_interleaved_bmm(ta, tb, out_api):
             original = torch.bmm(a, b)
         with patch.object(mod, "_pack", wraps=mod._pack) as packed:
             actual = torch.bmm(a, b, **kwargs)
-            assert packed.call_count == 8
+            # Each call rearranges both operands for one disjoint batch slice.
+            chunks = [call.args[0].size(0) for call in packed.call_args_list]
+            assert sum(chunks) == batch and min(chunks) > 0 and max(chunks) <= 5
+            for call in packed.call_args_list:
+                lhs, rhs = call.args[2:4]
+                assert (
+                    lhs.numel() + rhs.numel()
+                ) * lhs.element_size() <= mod._WORKSPACE_BYTES
         if out_api:
             assert out.data_ptr() == actual.data_ptr()
         assert torch.equal(actual, original)
