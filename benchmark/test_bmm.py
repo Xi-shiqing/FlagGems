@@ -73,6 +73,29 @@ def test_bmm_out(monkeypatch):
     bench.run()
 
 
+class TheadInterleavedBmmBenchmark(base.Benchmark):
+    def get_input_iter(self, dtype):
+        for batch, m, k, n in self.shapes:
+            for transpose_left in (False, True):
+                a, b = (
+                    torch.randn(rows, cols, 2 * batch, dtype=dtype, device=self.device)
+                    .narrow(2, 0, batch)
+                    .movedim(2, 0)
+                    for rows, cols in (
+                        ((k, m), (k, n)) if transpose_left else ((m, k), (n, k))
+                    )
+                )
+                yield (a.mT, b) if transpose_left else (a, b.mT)
+
+
+@pytest.mark.bmm
+@pytest.mark.skipif(flag_gems.vendor_name != "thead", reason="T-Head PPU")
+def test_thead_interleaved_bmm():
+    TheadInterleavedBmmBenchmark(
+        op_name="thead_interleaved_bmm", torch_op=torch.bmm, dtypes=[torch.bfloat16]
+    ).run()
+
+
 FP8_DTYPE = getattr(torch, "float8_e4m3fn", None)
 
 

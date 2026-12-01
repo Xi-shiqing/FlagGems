@@ -462,6 +462,14 @@ BlasBenchmark:
     - [16, 4096, 4096, 4096]
   shape_desc: "B, M, N, K"   # shapes are defined as (B, M, N, K)
 
+thead_interleaved_bmm:
+  shapes:
+    - [45, 237, 299, 325]
+    - [64, 811, 811, 811]
+    - [128, 600, 600, 600]
+    - [128, 1218, 1218, 1218]
+  shape_desc: "batch, M, K, N"
+
 addmm_vector_bias:
   shapes:
     - [1, 64, 256, 184]

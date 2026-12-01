@@ -115,12 +115,13 @@ def _prune_thead_fp32_bmm_configs(configs, nargs, **kwargs):
     # measured 64x64x32/W8/S2 schedule is now the default for this one layout;
     # FLAG_GEMS_PPU_BMM_HOTSHAPE=0 remains an explicit rollback switch.
     if (
-        os.getenv("FLAG_GEMS_PPU_BMM_HOTSHAPE", "1" if exact_hotshape else "0")
-        == "1"
+        os.getenv("FLAG_GEMS_PPU_BMM_HOTSHAPE", "1" if exact_hotshape else "0") == "1"
         and exact_hotshape
     ):
         target = (64, 64, 32, 1, 8, 2)
-        selected = [config for config in configs if _bmm_config_signature(config) == target]
+        selected = [
+            config for config in configs if _bmm_config_signature(config) == target
+        ]
         if len(selected) == 1:
             return selected
         # This exploratory schedule is intentionally not in the shared YAML
@@ -313,6 +314,14 @@ def bmm(A, B):
     if _use_packed_thead_rhs(A, B):
         B = B.contiguous()
     out = torch.empty((batch, M, N), dtype=A.dtype, device=A.device)
+    if A.dtype == torch.bfloat16 and runtime.device.vendor_name == "thead":
+        from flag_gems.runtime.backend._thead.ops.bmm_interleaved import (
+            try_interleaved_bf16_bmm,
+        )
+
+        result = try_interleaved_bf16_bmm(A, B, out, bmm_kernel.jit_function)
+        if result is not None:
+            return result
 
     grid_fn = lambda meta: (
         triton.cdiv(meta["M"], meta["TILE_M"]),
@@ -357,6 +366,16 @@ def bmm_out(A, B, out):
             return result
     if _use_packed_thead_rhs(A, B):
         B = B.contiguous()
+    if A.dtype == torch.bfloat16 and runtime.device.vendor_name == "thead":
+        from flag_gems.runtime.backend._thead.ops.bmm_interleaved import (
+            try_interleaved_bf16_bmm,
+        )
+
+        result = try_interleaved_bf16_bmm(
+            A, B, out, bmm_kernel.jit_function, check_overlap=True
+        )
+        if result is not None:
+            return result
 
     grid_fn = lambda meta: (
         triton.cdiv(meta["M"], meta["TILE_M"]),
