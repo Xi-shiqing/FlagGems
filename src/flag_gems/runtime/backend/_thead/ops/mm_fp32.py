@@ -333,7 +333,7 @@ def general_mm(a, b, c, M, N, K):
     )
     with torch_device_fn.device(a.device):
         allow_tf32 = _allow_tf32()
-        if allow_tf32 and M == 1225:
+        if allow_tf32:
             result = try_weight_tf32(a, b, c, M, N, K)
             if result is not None:
                 return result

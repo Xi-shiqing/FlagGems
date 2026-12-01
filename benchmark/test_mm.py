@@ -176,3 +176,26 @@ def test_thead_long_ieee_mm():
         ).run()
     finally:
         torch.backends.cuda.matmul.allow_tf32 = previous
+
+
+class TheadTf32WeightBenchmark(TheadTransposedMmBenchmark):
+    DEFAULT_SHAPES = [
+        (421, 320, 593, False, True),
+        (610, 768, 1536, False, True),
+        (1225, 768, 768, False, True),
+        (3419, 544, 704, False, True),
+        (6090, 768, 1536, False, True),
+    ]
+
+
+@pytest.mark.mm
+@pytest.mark.skipif(flag_gems.vendor_name != "thead", reason="T-Head PPU")
+def test_thead_tf32_weight_mm():
+    previous = torch.backends.cuda.matmul.allow_tf32
+    try:
+        torch.backends.cuda.matmul.allow_tf32 = True
+        TheadTf32WeightBenchmark(
+            op_name="thead_tf32_weight_mm", torch_op=torch.mm, dtypes=[torch.float32]
+        ).run()
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = previous
