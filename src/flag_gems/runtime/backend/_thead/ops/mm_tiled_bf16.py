@@ -37,7 +37,15 @@ _SPLIT_K_TILES = {
     (256, 58564, 256): (64, 128, 64, 16, 4, 2),
     (256, 65536, 256): (64, 128, 64, 16, 4, 2),
     (8, 65536, 256): (16, 64, 32, 32, 4, 2),
-    (512, 524288, 128): (64, 64, 32, 16, 4, 2),
+}
+
+# Very long transposed products use more depth panels and an FP32 tree
+# reduction. This keeps the PPU busy even for a 64-by-128 output.
+_LONG_WEIGHT_TILES = {
+    (64, 495616, 128): (32, 64, 64, 128, 4, 2),
+    (64, 524288, 128): (32, 64, 64, 128, 4, 2),
+    (512, 495616, 128): (64, 64, 64, 64, 4, 2),
+    (512, 524288, 128): (64, 64, 64, 64, 4, 2),
 }
 
 
@@ -88,10 +96,17 @@ def _split_k_kernel(
     BM: tl.constexpr,
     BN: tl.constexpr,
     BK: tl.constexpr,
+    PANEL_GRID: tl.constexpr,
 ):
-    rows = tl.program_id(0) * BM + tl.arange(0, BM)
-    cols = tl.program_id(1) * BN + tl.arange(0, BN)
-    split = tl.program_id(2)
+    if PANEL_GRID:
+        tile = tl.program_id(0)
+        row_tile, col_tile = tile // (N // BN), tile % (N // BN)
+        split = tl.program_id(1)
+    else:
+        row_tile, col_tile = tl.program_id(0), tl.program_id(1)
+        split = tl.program_id(2)
+    rows = row_tile * BM + tl.arange(0, BM)
+    cols = col_tile * BN + tl.arange(0, BN)
     blocks_per_split: tl.constexpr = triton.cdiv(triton.cdiv(K, BK), SPLITS)
     first_k = split * blocks_per_split * BK
     offsets = tl.arange(0, BK)
@@ -115,12 +130,26 @@ def _split_k_kernel(
 
 @triton.jit
 def _reduce_split_k(
-    Partial, Out, SIZE: tl.constexpr, SPLITS: tl.constexpr, BLOCK: tl.constexpr
+    Partial,
+    Out,
+    SIZE: tl.constexpr,
+    SPLITS: tl.constexpr,
+    BLOCK: tl.constexpr,
+    TREE_REDUCE: tl.constexpr,
 ):
     offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    total = tl.full((BLOCK,), 0.0, tl.float32)
-    for split in tl.static_range(SPLITS):
-        total += tl.load(Partial + split * SIZE + offsets, offsets < SIZE, 0.0)
+    if TREE_REDUCE:
+        split_ids = tl.arange(0, SPLITS)
+        values = tl.load(
+            Partial + split_ids[:, None] * SIZE + offsets[None, :],
+            offsets[None, :] < SIZE,
+            0.0,
+        )
+        total = tl.sum(values, axis=0)
+    else:
+        total = tl.full((BLOCK,), 0.0, tl.float32)
+        for split in tl.static_range(SPLITS):
+            total += tl.load(Partial + split * SIZE + offsets, offsets < SIZE, 0.0)
     tl.store(Out + offsets, total, offsets < SIZE)
 
 
@@ -148,13 +177,20 @@ def _tall_mm(a, b, out, tile):
     return out
 
 
-def _split_k_mm(a, b, out, tile):
+def _split_k_mm(a, b, out, tile, panel_grid):
     m, k = a.shape
     n = b.shape[1]
     bm, bn, bk, splits, warps, stages = tile
+    row_tiles, col_tiles = triton.cdiv(m, bm), n // bn
+    if panel_grid:
+        grid = (row_tiles * col_tiles, splits)
+        reduction_block = 64
+    else:
+        grid = (row_tiles, col_tiles, splits)
+        reduction_block = 256
     with torch_device_fn.device(a.device):
         partial = torch.empty((splits, m, n), device=a.device, dtype=torch.float32)
-        _split_k_kernel[(triton.cdiv(m, bm), n // bn, splits)](
+        _split_k_kernel[grid](
             a,
             b,
             partial,
@@ -165,11 +201,12 @@ def _split_k_mm(a, b, out, tile):
             bm,
             bn,
             bk,
+            panel_grid,
             num_warps=warps,
             num_stages=stages,
         )
-        _reduce_split_k[(triton.cdiv(m * n, 256),)](
-            partial, out, m * n, splits, 256, num_warps=4
+        _reduce_split_k[(triton.cdiv(m * n, reduction_block),)](
+            partial, out, m * n, splits, reduction_block, panel_grid, num_warps=4
         )
     return out
 
@@ -188,7 +225,9 @@ def try_tiled_bf16_mm(a, b, out):
         return None
     m, k = a.shape
     n = b.shape[1]
-    split_tile = _SPLIT_K_TILES.get((m, k, n))
+    key = (m, k, n)
+    long_weight_tile = _LONG_WEIGHT_TILES.get(key)
+    split_tile = long_weight_tile or _SPLIT_K_TILES.get(key)
     if m not in (58564, 65536, 495616, 524288) and split_tile is None:
         return None
     if (
@@ -210,7 +249,11 @@ def try_tiled_bf16_mm(a, b, out):
         return None
     if split_tile is not None:
         if a.stride() == (1, m) and b.stride() == (n, 1):
-            return _split_k_mm(a, b, out, split_tile)
+            if long_weight_tile and (a.has_names() or b.has_names() or out.has_names()):
+                return None
+            return _split_k_mm(
+                a, b, out, split_tile, panel_grid=long_weight_tile is not None
+            )
         return None
     if not a.is_contiguous():
         return None

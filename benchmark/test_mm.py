@@ -121,6 +121,9 @@ class TheadTransposedMmBenchmark(base.Benchmark):
         (524288, 128, 64, False, True),
         (256, 58564, 256, True, False),
         (8, 65536, 256, True, False),
+        (64, 495616, 128, True, False),
+        (64, 524288, 128, True, False),
+        (512, 495616, 128, True, False),
         (512, 524288, 128, True, False),
     ]
 
