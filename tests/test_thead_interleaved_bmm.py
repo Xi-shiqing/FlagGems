@@ -90,12 +90,40 @@ def test_interleaved_bmm_alias_and_fallbacks():
             expected = torch.bmm(a, b)
         out = a.new_empty(a.shape)
         assert mod.try_interleaved_bf16_bmm(a, b, out.mT, None) is None
-        assert mod.try_interleaved_bf16_bmm(a.contiguous(), b, out, None) is None
+        assert mod.try_interleaved_bf16_bmm(a.contiguous().mT, b, out, None) is None
         assert mod.try_interleaved_bf16_bmm(a[:2], b[:2], out[:2], None) is None
         alias = a.as_strided(out.shape, out.stride())
         actual = torch.bmm(a, b, out=alias)
         assert actual.data_ptr() == alias.data_ptr()
         assert torch.equal(actual, expected)
+
+
+@pytest.mark.parametrize("transpose_right", [False, True])
+@pytest.mark.parametrize("alias", [False, True])
+def test_only_right_operand_needs_packing(transpose_right, alias):
+    gen = torch.Generator(device=flag_gems.device).manual_seed(73)
+    batch, m, k = 23, 167, 151
+    n = k if alias else 127
+    a = torch.randn(
+        batch, m, k, device=flag_gems.device, dtype=torch.bfloat16, generator=gen
+    )
+    b = _matrix(gen, batch, k, n, transpose_right)
+    mod = import_module("flag_gems.runtime.backend._thead.ops.bmm_interleaved")
+    with flag_gems.use_gems():
+        with patch.object(mod, "try_interleaved_bf16_bmm", return_value=None):
+            expected = torch.bmm(a, b)
+        # The cap fits only a fraction of the batch. In-place out must retain
+        # every input until all groups have completed.
+        with patch.object(mod, "_WORKSPACE_BYTES", 5 * k * n * a.element_size()):
+            kernel = import_module("flag_gems.ops.bmm").bmm_kernel.jit_function
+            dest = a.new_empty((batch, m, n))
+            assert mod.try_interleaved_bf16_bmm(a, b, dest, kernel) is dest
+            assert torch.equal(dest, expected)
+            assert torch.equal(torch.bmm(a, b), expected)
+            if alias:
+                dest = a
+            assert torch.bmm(a, b, out=dest) is dest
+            assert torch.equal(dest, expected)
 
 
 def test_interleaved_bmm_backward():

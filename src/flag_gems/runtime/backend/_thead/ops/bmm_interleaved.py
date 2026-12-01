@@ -18,7 +18,7 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 
-# Bound the two scratch buffers together, including on long sequences.
+# Bound all operand packing buffers together, including on long sequences.
 _WORKSPACE_BYTES = 256 * 1024 * 1024
 
 
@@ -69,6 +69,26 @@ def _pack_plane(
         dst + dest,
         tl.trans(value),
         (lane[:, None] < width) & (pos[None, :] < packed_rows * leading),
+    )
+
+
+@triton.jit
+def _pack_right(
+    src, dst, width, rows: tl.constexpr, cols: tl.constexpr, pitch: tl.constexpr
+):
+    _pack_plane(
+        src,
+        dst,
+        tl.program_id(0),
+        tl.program_id(1),
+        width,
+        rows,
+        cols,
+        rows,
+        cols,
+        pitch,
+        64,
+        32,
     )
 
 
@@ -143,7 +163,7 @@ def _pack(a, b, lhs, rhs, left, right):
 
 
 def try_interleaved_bf16_bmm(a, b, out, kernel, *, check_overlap=False):
-    """Pack two batch-minor views, then run the existing BF16/FP32 BMM reduction."""
+    """Pack batch-minor operands and reuse a dense left operand directly."""
     if (
         a.dtype != torch.bfloat16
         or b.dtype != a.dtype
@@ -171,33 +191,38 @@ def try_interleaved_bf16_bmm(a, b, out, kernel, *, check_overlap=False):
         return None
     left = _physical_layout(a)
     right = _physical_layout(b)
-    if left is None or right is None:
+    if right is None or (left is None and not a.is_contiguous()):
         return None
-    # The source offsets and those in the existing BMM kernel use int32.
-    if (
-        max((m * k - 1) * left[2] + batch, (k * n - 1) * right[2] + batch, m * n)
-        >= 2**31
-    ):
+    # The batch index of a packed view is measured in its physical channel pitch.
+    if (k * n - 1) * right[2] + batch >= 2**31:
+        return None
+    if left is not None and (m * k - 1) * left[2] + batch >= 2**31:
         return None
     # Align the reduction dimension for transposed weights. Padding is kept
     # only when its storage cost is small relative to the original planes.
-    lhs_shape, rhs_shape = left[:2], right[:2]
+    lhs_shape = left[:2] if left is not None else None
+    rhs_shape = right[:2]
     depth = k
-    elements = m * k + k * n
-    if right[3] and k % 32:
+    elements = k * n + (m * k if left is not None else 0)
+    if left is not None and right[3] and k % 32:
         mp, kp, np = (triton.cdiv(v, 32) * 32 for v in (m, k, n))
         padded = (mp + np) * kp
         if 4 * padded <= 5 * elements and padded * a.element_size() <= _WORKSPACE_BYTES:
             lhs_shape = (kp, mp) if left[3] else (mp, kp)
             rhs_shape = (np, kp)
             elements, depth = padded, kp
-    group = min(batch, _WORKSPACE_BYTES // (a.element_size() * elements))
+    # Each batch slice has its own base pointer. Keep offsets inside that
+    # slice representable in the int32 arithmetic of the multiplication kernel.
+    group = min(
+        batch,
+        65535,
+        (2**31 - 1) // max(m * n, m * k),
+        _WORKSPACE_BYTES // (a.element_size() * elements),
+    )
     if group == 0:
         return None
     if group < batch and group >= 32:
         group = group // 32 * 32
-    if group * m * n >= 2**31:
-        return None
     aliases = check_overlap and (
         torch._C._overlaps(out, a) or torch._C._overlaps(out, b)
     )
@@ -205,13 +230,19 @@ def try_interleaved_bf16_bmm(a, b, out, kernel, *, check_overlap=False):
     tile_m = 128
     tile_n = 64 if right[3] else 128
     with torch_device_fn.device(a.device):
-        lhs = a.new_empty((group, *lhs_shape))
+        lhs = a.new_empty((group, *lhs_shape)) if lhs_shape is not None else None
         rhs = b.new_empty((group, *rhs_shape))
-        x = lhs.mT if left[3] else lhs
         y = rhs.mT if right[3] else rhs
         for start in range(0, batch, group):
             stop = min(start + group, batch)
-            _pack(a[start:stop], b[start:stop], lhs, rhs, left, right)
+            if lhs is None:
+                x = a[start:stop]
+                _pack_right[triton.cdiv(k * n, 64), triton.cdiv(stop - start, 32)](
+                    b[start:stop], rhs, stop - start, *right[:3], num_warps=4
+                )
+            else:
+                _pack(a[start:stop], b[start:stop], lhs, rhs, left, right)
+                x = lhs.mT if left[3] else lhs
             dest = target[start:stop]
             kernel[triton.cdiv(m, tile_m), triton.cdiv(n, tile_n), stop - start](
                 x,
