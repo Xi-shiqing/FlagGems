@@ -2239,6 +2239,20 @@ _FULL_CONFIG = (
 if vendor_name == "amd":
     _FULL_CONFIG = _FULL_CONFIG + (("empty.memory_format", empty),)
 
+if vendor_name == "thead":
+    from .runtime.backend._thead.ops.sdpa_output import (
+        scaled_dot_product_attention as _thead_sdpa_output,
+    )
+
+    _FULL_CONFIG += (
+        (
+            "scaled_dot_product_attention",
+            _thead_sdpa_output,
+            None,
+            (("AutogradCUDA", _thead_sdpa_output),),
+        ),
+    )
+
 # Cache mapping from function name -> list of _FULL_CONFIG entries for quick lookup
 FULL_CONFIG_BY_FUNC = {}
 for _item in _FULL_CONFIG:

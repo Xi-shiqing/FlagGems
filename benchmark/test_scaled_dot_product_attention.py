@@ -91,6 +91,32 @@ def test_scaled_dot_product_attention(monkeypatch, dropout_p, is_causal):
     bench.run()
 
 
+class TheadOutputAttentionBenchmark(base.Benchmark):
+    DEFAULT_SHAPE_DESC = "batch, heads, query rows, key rows, head dimension"
+
+    def get_input_iter(self, dtype):
+        for batch, heads, rows, cols, dim in self.shapes:
+            yield tuple(
+                torch.randn(
+                    (batch, n, heads, dim), device=self.device, dtype=dtype
+                ).transpose(1, 2)
+                for n in (rows, cols, cols)
+            )
+
+
+@pytest.mark.scaled_dot_product_attention
+@pytest.mark.skipif(flag_gems.vendor_name != "thead", reason="T-Head PPU")
+def test_thead_output_attention():
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+
+    with sdpa_kernel(SDPBackend.MATH):
+        TheadOutputAttentionBenchmark(
+            op_name="thead_output_attention",
+            torch_op=torch.nn.functional.scaled_dot_product_attention,
+            dtypes=[torch.bfloat16],
+        ).run()
+
+
 SDPA_FORWARD_SHAPES = [
     (4, 8, 1024, 64),
     (2, 4, 2048, 128),

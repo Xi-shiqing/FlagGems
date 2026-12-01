@@ -70,6 +70,7 @@ def _sdpa_math_kernel(
     BLOCK_N: tl.constexpr,
     IS_CAUSAL: tl.constexpr,
     HAS_ATTN_MASK: tl.constexpr,
+    STORE_WEIGHTS: tl.constexpr = True,
 ):
     start_m = tl.program_id(0)
     off_z = tl.program_id(1)
@@ -159,6 +160,9 @@ def _sdpa_math_kernel(
     tl.store(
         o_ptrs, acc.to(Out.dtype.element_ty), mask=q_mask[:, None] & d_mask[None, :]
     )
+
+    if not STORE_WEIGHTS:
+        return
 
     # Pass 2: recompute normalized probabilities with the finalized m_i / l_i
     # and materialize the full (Q_CTX, KV_CTX) attention weight matrix.
