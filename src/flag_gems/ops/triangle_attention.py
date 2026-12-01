@@ -26,7 +26,9 @@ import triton.language as tl
 
 from flag_gems.runtime import get_heuristic_config
 
-_BF16_QUERY_TILE = get_heuristic_config("triangle_attention")["BF16_QUERY_TILE"]
+_FORWARD_CONFIG = get_heuristic_config("triangle_attention")
+_BF16_QUERY_TILE = _FORWARD_CONFIG["BF16_QUERY_TILE"]
+_BF16_BIAS_ROW_ALIGNMENT = _FORWARD_CONFIG.get("BF16_BIAS_ROW_ALIGNMENT", 0)
 
 _PHYSICAL_FORWARD_CALLS = 0
 _PHYSICAL_BACKWARD_CALLS = 0
@@ -83,6 +85,39 @@ def _scaled_qk_with_bias(q, k, bias, scale: tl.constexpr, precision: tl.constexp
 
 
 @triton.jit
+def _copy_aligned_bias_rows(
+    src, dst, rows, width: tl.constexpr, pitch: tl.constexpr, tile: tl.constexpr
+):
+    offset = tl.program_id(0) * tile + tl.arange(0, tile)
+    row = offset // pitch
+    col = offset % pitch
+    value = tl.load(src + row * width + col, (row < rows) & (col < width), other=0.0)
+    tl.store(dst + offset, value, row < rows)
+
+
+def _forward_bias_rows(bias, groups, query_width, block, alignment):
+    """Align rows reused by independent attention groups on the PPU."""
+    b, _, h, size, _ = bias.shape
+    if (
+        not alignment
+        or groups < 24
+        or size < 128
+        or query_width != 32
+        or size * bias.element_size() % alignment == 0
+    ):
+        return bias, 0
+    pitch = triton.cdiv(size, block) * block
+    elements = b * h * size * pitch
+    if elements * bias.element_size() > 128 * 1024**2:
+        return bias, 0
+    packed = bias.new_empty((b, h, size, pitch))
+    _copy_aligned_bias_rows[(triton.cdiv(elements, 256),)](
+        bias, packed, b * h * size, size, pitch, 256, num_warps=4
+    )
+    return packed, pitch
+
+
+@triton.jit
 def _streaming_triangle_attention_fwd_ieee_v1(
     q_ptr,
     k_ptr,
@@ -102,6 +137,7 @@ def _streaming_triangle_attention_fwd_ieee_v1(
     qk_allow_tf32: tl.constexpr,
     pv_allow_tf32: tl.constexpr,
     scale: tl.constexpr,
+    bias_row_pitch: tl.constexpr = 0,
 ):
     start_m = tl.program_id(0) * block_m
     h = tl.program_id(1)
@@ -163,8 +199,9 @@ def _streaming_triangle_attention_fwd_ieee_v1(
             mask=valid_n[None, :],
             other=-1.0e9,
         )
-        bias2_base = (b * n_heads + h) * s_size * s_size
-        bias2_offsets = bias2_base + offs_m[:, None] * s_size + offs_n[None, :]
+        pitch: tl.constexpr = bias_row_pitch if bias_row_pitch else s_size
+        bias2_base = (b * n_heads + h) * s_size * pitch
+        bias2_offsets = bias2_base + offs_m[:, None] * pitch + offs_n[None, :]
         valid_scores = valid_m[:, None] & valid_n[None, :]
         bias2 = tl.load(
             bias2_ptr + bias2_offsets,
@@ -749,9 +786,12 @@ def _streaming_triangle_attention_forward_impl(
     # accumulator is seeded with the additive biases before QK is accumulated.
     # This is an algorithmic ordering choice, not a vendor/device heuristic.
     bias_seeded_qk = True
-    _streaming_triangle_attention_fwd_ieee_v1[
-        (triton.cdiv(s, block_m), h, b * n)
-    ](
+    bias_pitch = 0
+    if _BF16_BIAS_ROW_ALIGNMENT and q.dtype == torch.bfloat16 and tf32_mode == "none":
+        bias2, bias_pitch = _forward_bias_rows(
+            bias2, n, d, block_n, _BF16_BIAS_ROW_ALIGNMENT
+        )
+    _streaming_triangle_attention_fwd_ieee_v1[(triton.cdiv(s, block_m), h, b * n)](
         q,
         k,
         v,
@@ -766,6 +806,7 @@ def _streaming_triangle_attention_forward_impl(
         head_dim=d,
         block_m=block_m,
         block_n=block_n,
+        bias_row_pitch=bias_pitch,
         save_lse=save_lse,
         bias_seeded_qk=bias_seeded_qk,
         qk_allow_tf32=(

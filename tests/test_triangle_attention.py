@@ -144,6 +144,52 @@ def test_bnhsd_layout_forward_and_backward_match_bnshd():
         torch.testing.assert_close(got, wanted)
 
 
+@pytest.mark.parametrize(
+    ("groups", "length", "dtype", "scale", "packed"),
+    [
+        (25, 161, torch.float32, 1.0, True),
+        (31, 162, torch.bfloat16, 32**-0.5, True),
+        (27, 164, torch.bfloat16, 1.0, False),
+        (5, 173, torch.float32, 32**-0.5, False),
+    ],
+)
+@pytest.mark.triangle_attention
+def test_shared_bias_rows_preserve_values_and_gradients(
+    monkeypatch, groups, length, dtype, scale, packed
+):
+    from importlib import import_module
+
+    mod = import_module("flag_gems.ops.triangle_attention")
+    generator = torch.Generator(device="cuda").manual_seed(712)
+    shape = (2, groups, length, 2, 32)
+
+    def random(dims, dt=torch.bfloat16):
+        return torch.randn(dims, device="cuda", dtype=dt, generator=generator)
+
+    q, k, v, upstream = [random(shape) for _ in range(4)]
+    mask = random((2, groups, 1, 1, length), torch.float32)
+    mask[..., ::5] = -1000
+    bias = random((2, 1, 2, length, length * 2), dtype)[..., ::2]
+
+    def evaluate(alignment):
+        monkeypatch.setattr(mod, "_BF16_BIAS_ROW_ALIGNMENT", alignment)
+        with torch.no_grad():
+            predicted = mod.triangle_attention(q, k, v, mask, bias, scale=scale)
+        a, b, c, delta = [x.detach().requires_grad_() for x in (q, k, v, bias)]
+        result = mod.triangle_attention(a, b, c, mask, delta, scale=scale)
+        grads = torch.autograd.grad(result, (a, b, c, delta), upstream)
+        return predicted, result.detach(), *grads
+
+    storage, pitch = mod._forward_bias_rows(bias.contiguous(), groups, 32, 32, 8)
+    assert bool(pitch) == packed
+    if packed:
+        assert torch.equal(storage[..., :length], bias[:, 0])
+    previous, current = evaluate(0), evaluate(8)
+    assert all(
+        torch.equal(old, new) for old, new in zip(previous, current, strict=True)
+    )
+
+
 def test_bias1_is_explicitly_non_learnable():
     from flag_gems.ops.triangle_attention import triangle_attention
 
