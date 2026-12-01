@@ -16,6 +16,7 @@
 
 import sys
 from contextlib import ExitStack
+from importlib import import_module
 from unittest.mock import patch
 
 import pytest
@@ -71,10 +72,13 @@ def test_mm(m, k, n, at, bt, out, hit):
 
     a, b = source(m, k, at), source(k, n, bt)
     with flag_gems.use_gems(), torch.no_grad():
+        tiled = import_module("flag_gems.runtime.backend._thead.ops.mm_tiled_bf16")
         modules = [
             q
             for q in tuple(sys.modules.values())
-            if str(getattr(q, "__file__", "")).endswith("/_thead/ops/mm.py")
+            if str(getattr(q, "__file__", "")).endswith(
+                ("/_thead/ops/mm.py", "/_thead/ops/mm_tiled_bf16.py")
+            )
             and hasattr(q, "try_tiled_bf16_mm")
         ]
         assert modules
@@ -97,8 +101,8 @@ def test_mm(m, k, n, at, bt, out, hit):
         with ExitStack() as on:
             for mod in modules:
 
-                def observe(*args, fn=mod.try_tiled_bf16_mm):
-                    value = fn(*args)
+                def observe(*args, fn=mod.try_tiled_bf16_mm, **kwargs):
+                    value = fn(*args, **kwargs)
                     if value is not None:
                         used.append(True)
                     return value
@@ -108,6 +112,21 @@ def test_mm(m, k, n, at, bt, out, hit):
             assert bool(used) == hit
             if hit and k > 50000:
                 assert torch.equal(actual, run())
+        if k in (495616, 524288):
+            generic = import_module("flag_gems.ops.mm")
+            with patch.object(
+                tiled, "try_tiled_bf16_mm", wraps=tiled.try_tiled_bf16_mm
+            ) as route:
+                if out:
+                    dst = torch.empty_like(actual)
+                    direct = generic.mm_out(a, b, out=dst)
+                    assert direct.data_ptr() == dst.data_ptr()
+                else:
+                    direct = generic.mm(a, b)
+                if hit:
+                    route.assert_called_once()
+                    assert route.call_args.kwargs == {"long_weights_only": True}
+            assert torch.equal(direct, actual)
     assert actual.dtype == base.dtype and actual.stride() == base.stride()
     ids = torch.tensor([0, 1, m // 2, m - 1], device=a.device)
     take = torch.tensor([0, 1, n // 2, n - 1], device=b.device)

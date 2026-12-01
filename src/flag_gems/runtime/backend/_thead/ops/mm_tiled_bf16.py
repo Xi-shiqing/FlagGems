@@ -220,13 +220,15 @@ def _narrow_output_tile(m, k, n):
     return None
 
 
-def try_tiled_bf16_mm(a, b, out):
+def try_tiled_bf16_mm(a, b, out, *, long_weights_only=False):
     if a.dtype != torch.bfloat16 or a.ndim != 2 or b.ndim != 2:
         return None
     m, k = a.shape
     n = b.shape[1]
     key = (m, k, n)
     long_weight_tile = _LONG_WEIGHT_TILES.get(key)
+    if long_weights_only and long_weight_tile is None:
+        return None
     split_tile = long_weight_tile or _SPLIT_K_TILES.get(key)
     if m not in (58564, 65536, 495616, 524288) and split_tile is None:
         return None

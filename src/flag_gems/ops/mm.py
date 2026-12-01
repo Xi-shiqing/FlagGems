@@ -426,6 +426,16 @@ def get_higher_dtype(a, b):
 
 
 def general_mm(a, b, c, M, N, K):
+    if (
+        K >= 262144
+        and a.dtype == torch.bfloat16
+        and runtime.device.vendor_name == "thead"
+    ):
+        from flag_gems.runtime.backend._thead.ops.mm_tiled_bf16 import try_tiled_bf16_mm
+
+        result = try_tiled_bf16_mm(a, b, c, long_weights_only=True)
+        if result is not None:
+            return result
     grid = lambda META: (
         triton.cdiv(M, META["BLOCK_M"]) * triton.cdiv(N, META["BLOCK_N"]),
     )
