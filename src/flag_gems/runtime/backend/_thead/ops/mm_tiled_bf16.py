@@ -23,12 +23,12 @@ from flag_gems.runtime import torch_device_fn
 # (K, N, right operand transposed) -> (BM, BN, BK, warps, stages, row group).
 _TALL_TILES = {
     (256, 256, False): (128, 256, 32, 8, 3, 4),
-    (256, 256, True): (64, 128, 64, 4, 2, 8),
+    (256, 256, True): (128, 128, 64, 4, 3, 8),
     (1024, 256, False): (128, 256, 32, 8, 3, 4),
     (256, 1024, False): (128, 256, 32, 8, 3, 4),
-    (256, 1024, True): (128, 256, 64, 8, 3, 8),
+    (256, 1024, True): (128, 128, 64, 4, 3, 8),
     (128, 512, False): (64, 128, 32, 4, 3, 8),
-    (128, 512, True): (128, 256, 64, 8, 3, 8),
+    (128, 512, True): (128, 256, 128, 8, 3, 4),
     (512, 128, False): (64, 128, 32, 4, 3, 1),
 }
 
@@ -77,7 +77,12 @@ def _tall_mm_kernel(
     for block in range(K // BK):
         depth = block * BK + depths
         lhs = tl.load(A + rows[:, None] * K + depth[None, :], rows[:, None] < M, 0.0)
-        rhs = tl.load(B + depth[:, None] * STRIDE_BK + cols[None, :] * STRIDE_BN)
+        if STRIDE_BK == 1 and N >= 256:
+            # Read the stored weight rows contiguously before the dot product.
+            weights = tl.load(B + cols[:, None] * STRIDE_BN + depth[None, :])
+            rhs = tl.trans(weights)
+        else:
+            rhs = tl.load(B + depth[:, None] * STRIDE_BK + cols[None, :] * STRIDE_BN)
         acc = tl.dot(lhs, rhs, acc, out_dtype=tl.float32)
     tl.store(
         C + rows[:, None] * N + cols[None, :], acc.to(tl.bfloat16), rows[:, None] < M

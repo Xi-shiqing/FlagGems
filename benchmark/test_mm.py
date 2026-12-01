@@ -113,8 +113,12 @@ class TheadTransposedMmBenchmark(base.Benchmark):
     DEFAULT_SHAPE_DESC = "M, K, N, transpose A, transpose B"
     DEFAULT_SHAPES = [
         (58564, 256, 256, False, True),
+        (65536, 256, 256, False, True),
         (65536, 256, 256, False, False),
+        (58564, 256, 1024, False, True),
+        (65536, 256, 1024, False, True),
         (495616, 128, 512, False, True),
+        (524288, 128, 512, False, True),
         (58564, 128, 64, False, True),
         (65536, 128, 64, False, True),
         (495616, 128, 64, False, True),

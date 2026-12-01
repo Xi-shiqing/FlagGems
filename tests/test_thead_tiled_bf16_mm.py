@@ -35,9 +35,12 @@ pytestmark = [
     [
         (58564, 256, 256, False, True, False, True),
         (65536, 256, 256, False, False, True, True),
+        (65536, 256, 256, False, True, True, True),
         (58564, 256, 1024, False, True, True, True),
+        (65536, 256, 1024, False, True, False, True),
         (65536, 1024, 256, False, False, False, True),
         (495616, 128, 512, False, True, False, True),
+        (524288, 128, 512, False, True, True, True),
         (524288, 512, 128, False, False, True, True),
         (58564, 128, 64, False, True, False, True),
         (65536, 128, 64, False, True, True, True),
