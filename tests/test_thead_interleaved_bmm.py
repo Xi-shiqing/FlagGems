@@ -137,3 +137,63 @@ def test_interleaved_bmm_backward():
             expected = torch.autograd.grad(torch.bmm(a, b), (a, b), upstream)
         actual = torch.autograd.grad(torch.bmm(a, b), (a, b), upstream)
         assert all(torch.equal(x, y) for x, y in zip(actual, expected))
+
+
+@pytest.mark.parametrize("transpose_right", [False, True])
+def test_dense_transposed_planes_forward_and_backward(transpose_right):
+    batch, m, k, n = 15, 169, 177, 199
+    gen = torch.Generator(device=flag_gems.device).manual_seed(53)
+
+    def dense(rows, cols, transpose):
+        shape = (cols, rows) if transpose else (rows, cols)
+        data = torch.randn(
+            batch + 1,
+            *shape,
+            device=flag_gems.device,
+            dtype=torch.bfloat16,
+            generator=gen,
+        )[1:]
+        return (data.mT if transpose else data).requires_grad_()
+
+    a = dense(m, k, not transpose_right)
+    b = dense(k, n, transpose_right)
+    dy = torch.randn(batch, m, n, dtype=a.dtype, device=a.device, generator=gen)
+    mod = import_module("flag_gems.runtime.backend._thead.ops.bmm_interleaved")
+    with flag_gems.use_gems():
+        with patch.object(mod, "try_dense_transposed_bf16_bmm", return_value=None):
+            original = torch.bmm(a, b)
+            grads = torch.autograd.grad(original, (a, b), dy)
+        with patch.object(mod, "_multiply_planes", wraps=mod._multiply_planes) as call:
+            result = torch.bmm(a, b)
+            call.assert_called_once()
+        assert torch.equal(result, original)
+        actual = torch.autograd.grad(result, (a, b), dy)
+        assert all(torch.equal(x, y) for x, y in zip(actual, grads))
+    ref = a[-1, ::17].detach().cpu().double() @ b[-1, :, ::21].detach().cpu().double()
+    torch.testing.assert_close(
+        result[-1, ::17, ::21].detach().cpu().double(), ref, rtol=0.004, atol=0.002
+    )
+
+
+@pytest.mark.parametrize("transpose_right", [False, True])
+def test_dense_planes_out_alias_and_fallback(transpose_right):
+    gen = torch.Generator(device=flag_gems.device).manual_seed(61)
+    side = 181
+    a, b = (
+        torch.randn(
+            15, side, side, dtype=torch.bfloat16, device=flag_gems.device, generator=gen
+        )
+        for _ in range(2)
+    )
+    mod = import_module("flag_gems.runtime.backend._thead.ops.bmm_interleaved")
+    with flag_gems.use_gems():
+        # Both transposed, both contiguous and small batches use normal dispatch.
+        assert mod.try_dense_transposed_bf16_bmm(a, b, a, None) is None
+        assert mod.try_dense_transposed_bf16_bmm(a.mT, b.mT, a, None) is None
+        assert mod.try_dense_transposed_bf16_bmm(a[:2], b[:2].mT, a[:2], None) is None
+        left, right = (a, b.mT) if transpose_right else (a.mT, b)
+        dest = a if transpose_right else b
+        with patch.object(mod, "try_dense_transposed_bf16_bmm", return_value=None):
+            ref = torch.bmm(left, right)
+        assert torch.bmm(left, right, out=dest) is dest
+        assert torch.equal(dest, ref)

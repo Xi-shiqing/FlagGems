@@ -88,6 +88,10 @@ class TheadInterleavedBmmBenchmark(base.Benchmark):
                 left, right = (a.mT, b) if transpose_left else (a, b.mT)
                 yield left, right
                 yield left.contiguous(), right
+                if transpose_left:
+                    yield left.mT.contiguous().mT, right.contiguous()
+                else:
+                    yield left.contiguous(), right.mT.contiguous().mT
 
 
 @pytest.mark.bmm

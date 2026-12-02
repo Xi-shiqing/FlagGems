@@ -162,8 +162,72 @@ def _pack(a, b, lhs, rhs, left, right):
     )
 
 
+def _multiply_planes(a, b, out, kernel, depth, tile_n):
+    batch, m, n = out.shape
+    tile_m = 128
+    kernel[triton.cdiv(m, tile_m), triton.cdiv(n, tile_n), batch](
+        a,
+        b,
+        out,
+        m,
+        n,
+        depth,
+        *a.stride(),
+        *b.stride(),
+        *out.stride(),
+        TILE_M=tile_m,
+        TILE_N=tile_n,
+        TILE_K=32,
+        GROUP_M=1,
+        DIVISIBLE_M=m % tile_m == 0,
+        DIVISIBLE_N=n % tile_n == 0,
+        DIVISIBLE_K=depth % 32 == 0,
+        IS_FP64=False,
+        num_warps=8,
+        num_stages=3,
+    )
+
+
+def try_dense_transposed_bf16_bmm(a, b, out, kernel, *, check_overlap=False):
+    """Use the existing dense BMM tile directly on a batch of transposed planes."""
+    if a.ndim != 3 or b.ndim != 3 or out.ndim != 3:
+        return None
+    batch, m, k = a.shape
+    n = b.size(2)
+    if (
+        b.shape[:2] != (batch, k)
+        or out.shape != (batch, m, n)
+        or not 8 <= batch <= 65535
+        or min(m, n, k) < 128
+        or batch * m * n * k < 32 * 1024**2
+        or max(a.numel(), b.numel(), out.numel()) >= 2**31
+        or not a.is_cuda
+        or a.dtype != torch.bfloat16
+        or b.dtype != a.dtype
+        or out.dtype != a.dtype
+        or a.device != b.device
+        or a.device != out.device
+        or not out.is_contiguous()
+        or a.is_neg()
+        or b.is_neg()
+        or out.is_neg()
+    ):
+        return None
+    right_transposed = a.is_contiguous() and b.stride() == (k * n, 1, k)
+    left_transposed = b.is_contiguous() and a.stride() == (m * k, 1, m)
+    if not (right_transposed or left_transposed):
+        return None
+    aliases = check_overlap and (
+        torch._C._overlaps(out, a) or torch._C._overlaps(out, b)
+    )
+    target = torch.empty_like(out) if aliases else out
+    with torch_device_fn.device(a.device):
+        _multiply_planes(a, b, target, kernel, k, 64 if right_transposed else 128)
+    return out.copy_(target) if aliases else out
+
+
 def try_interleaved_bf16_bmm(a, b, out, kernel, *, check_overlap=False):
-    """Pack batch-minor operands and reuse a dense left operand directly."""
+    """Select a multiplication tile or pack operands according to their strides."""
     if (
         a.dtype != torch.bfloat16
         or b.dtype != a.dtype
@@ -173,6 +237,8 @@ def try_interleaved_bf16_bmm(a, b, out, kernel, *, check_overlap=False):
         or out.device != a.device
         or a.ndim != 3
         or b.ndim != 3
+        or a.layout != torch.strided
+        or b.layout != torch.strided
         or not out.is_contiguous()
         or a.is_neg()
         or b.is_neg()
@@ -189,9 +255,13 @@ def try_interleaved_bf16_bmm(a, b, out, kernel, *, check_overlap=False):
         or batch * m * n * k < 32 * 1024**2
     ):
         return None
-    left = _physical_layout(a)
     right = _physical_layout(b)
-    if right is None or (left is None and not a.is_contiguous()):
+    if right is None:
+        return try_dense_transposed_bf16_bmm(
+            a, b, out, kernel, check_overlap=check_overlap
+        )
+    left = _physical_layout(a)
+    if left is None and not a.is_contiguous():
         return None
     # The batch index of a packed view is measured in its physical channel pitch.
     if (k * n - 1) * right[2] + batch >= 2**31:
@@ -227,7 +297,6 @@ def try_interleaved_bf16_bmm(a, b, out, kernel, *, check_overlap=False):
         torch._C._overlaps(out, a) or torch._C._overlaps(out, b)
     )
     target = torch.empty_like(out) if aliases else out
-    tile_m = 128
     tile_n = 64 if right[3] else 128
     with torch_device_fn.device(a.device):
         lhs = a.new_empty((group, *lhs_shape)) if lhs_shape is not None else None
@@ -244,25 +313,5 @@ def try_interleaved_bf16_bmm(a, b, out, kernel, *, check_overlap=False):
                 _pack(a[start:stop], b[start:stop], lhs, rhs, left, right)
                 x = lhs.mT if left[3] else lhs
             dest = target[start:stop]
-            kernel[triton.cdiv(m, tile_m), triton.cdiv(n, tile_n), stop - start](
-                x,
-                y,
-                dest,
-                m,
-                n,
-                depth,
-                *x.stride(),
-                *y.stride(),
-                *dest.stride(),
-                TILE_M=tile_m,
-                TILE_N=tile_n,
-                TILE_K=32,
-                GROUP_M=1,
-                DIVISIBLE_M=m % tile_m == 0,
-                DIVISIBLE_N=n % tile_n == 0,
-                DIVISIBLE_K=depth % 32 == 0,
-                IS_FP64=False,
-                num_warps=8,
-                num_stages=3,
-            )
+            _multiply_planes(x, y, dest, kernel, depth, tile_n)
     return out.copy_(target) if aliases else out
