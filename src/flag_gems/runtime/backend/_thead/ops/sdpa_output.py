@@ -50,6 +50,10 @@ def _stream_output(query, key, value, scale):
     return out
 
 
+# Scoped inference policies may provide an ordered reduction.
+_extra_output = None
+
+
 def scaled_dot_product_attention(
     query,
     key,
@@ -67,6 +71,12 @@ def scaled_dot_product_attention(
         )
         if result is not None:
             return result
+    if _extra_output is not None:
+        custom = _extra_output(
+            query, key, value, attn_mask, dropout_p, is_causal, scale, enable_gqa
+        )
+        if custom is not None:
+            return custom
     tensors = (query, key, value)
     cuda = torch.backends.cuda
     if (

@@ -24,6 +24,21 @@ def _silu_rn(x):
 
 @pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
 @triton.jit
+def _silu_bf16(x):
+    xf = x.to(tl.float32)
+    y = tl.div_rn(xf, 1.0 + libdevice.exp(-xf))
+    word = x.to(tl.uint16, bitcast=True)
+    magnitude = word & 0x7FFF
+    # For these two exponent bins the FP32 denominator rounds to two.
+    # Halve in units of the BF16 subnormal spacing, rounding ties to even.
+    half = (magnitude >> 1) + ((magnitude & 3) == 3).to(tl.uint16)
+    rounded = y.to(tl.bfloat16).to(tl.uint16, bitcast=True)
+    result = tl.where(magnitude <= 255, (word & 0x8000) | half, rounded)
+    return result.to(tl.uint16).to(tl.bfloat16, bitcast=True)
+
+
+@pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
+@triton.jit
 def _silu_backward_rn(x, dy):
     x, dy = x.to(tl.float32), dy.to(tl.float32)
     sigma = div_rn(1.0, 1.0 + libdevice.exp(-x))
@@ -56,10 +71,14 @@ def _run(x, out=None):
 
 
 def silu(self):
+    if self.dtype == torch.bfloat16:
+        return _silu_bf16(self)
     return _run(self) if self.dtype == torch.float32 else _generic_silu(self)
 
 
 def silu_(self):
+    if self.dtype == torch.bfloat16:
+        return _silu_bf16(self, out0=self)
     return _run(self, self) if self.dtype == torch.float32 else _generic_silu_(self)
 
 
