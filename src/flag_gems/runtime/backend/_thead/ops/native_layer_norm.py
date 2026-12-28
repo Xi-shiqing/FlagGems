@@ -114,7 +114,8 @@ def try_output_norm(x, shape, weight, bias, eps):
         return None
     if torch._C._are_functorch_transforms_active() or any(
         type(t) not in (torch.Tensor, torch.nn.Parameter) or t.has_names()
-        for t in (x, weight, bias) if t is not None
+        for t in (x, weight, bias)
+        if t is not None
     ):
         return None
     return try_row_norm(x, shape, weight, bias, eps, output_only=True)
@@ -125,3 +126,56 @@ def native_layer_norm(input, normalized_shape, weight=None, bias=None, eps=1e-5)
     if result is not None:
         return result
     return generic_native_layer_norm(input, normalized_shape, weight, bias, eps)
+
+
+def try_narrow_inference_norm(x, shape, weight, bias, eps):
+    """Normalize many short FP32 rows without writing unused training statistics."""
+    if (
+        len(shape) != 1
+        or not 1 <= shape[0] <= 64
+        or torch.is_grad_enabled()
+        or torch.autograd.forward_ad._current_level >= 0
+        or torch._C._are_functorch_transforms_active()
+        or type(x) is not torch.Tensor
+        or not x.is_cuda
+        or not 32768 <= x.numel() <= 2**30
+        or x.ndim == 0
+        or x.shape[-1] != shape[0]
+    ):
+        return None
+    for index, t in enumerate((x, weight, bias)):
+        if t is None:
+            continue
+        if (
+            type(t) not in (torch.Tensor, torch.nn.Parameter)
+            or t.device != x.device
+            or t.layout != torch.strided
+            or t.dtype != torch.float32
+            or t.is_neg()
+            or t.has_names()
+            or not t.is_contiguous()
+            or (index != 0 and t.shape != tuple(shape))
+        ):
+            return None
+    width = shape[0]
+    rows = x.numel() // width
+    cols = triton.next_power_of_2(width)
+    tile = 1024 // cols
+    y = torch.empty_like(x)
+    with torch_device_fn.device(x.device):
+        tiled_norm[(triton.cdiv(rows, tile),)](
+            x,
+            weight,
+            bias,
+            y,
+            None,
+            None,
+            rows,
+            width,
+            eps,
+            tile,
+            cols,
+            num_warps=4,
+            num_stages=1,
+        )
+    return y
