@@ -232,3 +232,55 @@ def test_checkpoint_initialization(monkeypatch, complete):
     assert primitives.trunc_normal_init_ is initialize
     assert torch.all(model.weight == (4.0 if complete else 27.0))
     assert torch.all(model.bias == 1)
+
+
+@pytest.mark.parametrize(
+    "action,loads",
+    [("zero", 1), ("before", 2), ("changed", 2), ("another", 2), ("buffer", 2)],
+)
+def test_checkpoint_explicit_zero(monkeypatch, action, loads):
+    inference = pytest.importorskip("runner.inference")
+    primitives = pytest.importorskip("protenix.model.modules.primitives")
+    from flag_gems.patches.protenix_checkpoint import inference_checkpoint
+
+    original_zero = torch.nn.init.zeros_
+    restored = []
+
+    def initialize(tensor, **kwargs):
+        with torch.no_grad():
+            tensor.fill_(17.0)
+
+    class Runner:
+        def __init__(self):
+            self.init_model()
+            self.load_checkpoint()
+
+        def init_model(self):
+            self.model = torch.nn.Linear(3, 5)
+            weight = self.model.weight
+            if action == "before":
+                torch.nn.init.zeros_(weight)
+            primitives.trunc_normal_init_(weight)
+            if action in ("zero", "changed", "another", "buffer"):
+                torch.nn.init.zeros_(weight)
+            if action == "changed":
+                with torch.no_grad():
+                    weight[0, 0] = 1
+            if action == "buffer":
+                self.model.register_buffer("extra", torch.zeros(1))
+
+        def load_checkpoint(self):
+            restored.append(1)
+            state = {} if action == "another" else {"bias": torch.ones(5)}
+            self.model.load_state_dict(state, strict=False)
+
+    monkeypatch.setattr(inference, "InferenceRunner", Runner)
+    monkeypatch.setattr(primitives, "trunc_normal_init_", initialize)
+    with inference_checkpoint():
+        model = Runner().model
+    assert torch.nn.init.zeros_ is original_zero
+    assert len(restored) == loads
+    expected = torch.full_like(model.weight, 17 if action == "before" else 0)
+    if action == "changed":
+        expected[0, 0] = 1
+    torch.testing.assert_close(model.weight, expected, atol=0, rtol=0)

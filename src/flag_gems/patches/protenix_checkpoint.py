@@ -10,7 +10,7 @@ import torch
 
 @contextmanager
 def inference_checkpoint():
-    """Skip temporary SciPy draws only for models fully restored from disk.
+    """Skip SciPy draws replaced by checkpoint data or an explicit zero fill.
 
     The inference runner constructs its model immediately before loading its
     checkpoint. Training and subsequent runner operations use the original
@@ -24,19 +24,33 @@ def inference_checkpoint():
     init_model = InferenceRunner.init_model
     load_checkpoint = InferenceRunner.load_checkpoint
 
-    def keep_linear_defaults(weights, scale=1.0, fan="fan_in"):
-        # nn.Linear has already allocated and initialized this parameter.
-        return None
+    zeros = torch.nn.init.zeros_
 
     @wraps(initialize)
     def build(self, *args, **kwargs):
         rng = None
+        skipped = set()
+        zeroed = {}
+
+        def keep_linear_defaults(weights, scale=1.0, fan="fan_in"):
+            # nn.Linear has already initialized this parameter. A later
+            # truncated normal would invalidate any earlier zero fill.
+            skipped.add(id(weights))
+            zeroed.pop(id(weights), None)
+
+        @wraps(zeros)
+        def track_zero(tensor):
+            result = zeros(tensor)
+            if id(tensor) in skipped:
+                zeroed[id(tensor)] = tensor
+            return result
 
         @wraps(init_model)
         def allocate(runner):
             nonlocal rng
             rng = torch.random.get_rng_state(), np.random.get_state()
             with (
+                patch.object(torch.nn.init, "zeros_", track_zero),
                 patch.object(layers, "trunc_normal_init_", keep_linear_defaults),
                 patch.object(primitives, "trunc_normal_init_", keep_linear_defaults),
             ):
@@ -50,7 +64,23 @@ def inference_checkpoint():
 
             def check(module, incompatible):
                 nonlocal complete
-                complete = not incompatible.missing_keys
+                if not incompatible.missing_keys:
+                    complete = True
+                    return
+                # Some optional projections are explicitly zeroed after
+                # initialization. Accept only the same parameter, still all
+                # zero, with that observed overwrite. Unknown keys, buffers
+                # or subsequently modified parameters need the full rebuild.
+                parameters = dict(module.named_parameters())
+                for name in incompatible.missing_keys:
+                    p = parameters.get(name)
+                    if (
+                        p is None
+                        or zeroed.get(id(p)) is not p
+                        or torch.count_nonzero(p).item()
+                    ):
+                        return
+                complete = True
 
             hook = runner.model.register_load_state_dict_post_hook(check)
             try:
