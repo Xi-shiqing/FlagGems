@@ -122,7 +122,9 @@ def _inference_kernels(
                     scores += bias
             else:
                 counts["half_pair_bias"] += 1
-            return torch.matmul(layers.softmax_no_cast(scores, -1), value)
+            # Release the logits before autocast converts probabilities for PV.
+            scores = layers.softmax_no_cast(scores, -1)
+            return torch.matmul(scores, value)
         probabilities = try_pair_bias_softmax_(scores, biases[0], biases[1])
         if probabilities is None:
             for bias in biases:

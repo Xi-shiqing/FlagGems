@@ -1,5 +1,7 @@
 """Scoped FP16 inference on T-Head with the Protenix Torch triangle backend."""
 
+import weakref
+
 import pytest
 import torch
 
@@ -167,6 +169,42 @@ def test_fp16_triangle_attention(fp16_scope, mask_dtype):
                 assert torch.equal(actual.view(torch.int16), ref.view(torch.int16))
                 if gems:
                     assert calls["half_pair_bias"] == int(i == len(biases) - 1)
+
+
+@pytest.mark.parametrize("pair_rows", [1, 8])
+@torch.no_grad()
+def test_fp16_release_attention_scores(monkeypatch, pair_rows):
+    pytest.importorskip("protenix.model.triangular.triangular")
+    from protenix.model.triangular import layers
+
+    from flag_gems.patches.protenix import use_protenix_fp16
+
+    q, k, v = torch.randn(3, 4, 2, 8, 16, device="cuda", dtype=torch.float16)
+    mask = torch.randn(4, 1, 1, 8, device=q.device)
+    pair = torch.randn(1, 2, pair_rows, 8, device=q.device, dtype=q.dtype)
+    matmul = torch.matmul
+    softmax = layers.softmax_no_cast
+    logits = []
+    released = []
+
+    def observe_softmax(scores, dim):
+        logits.append(weakref.ref(scores))
+        return softmax(scores, dim)
+
+    def observe_matmul(left, right):
+        if right is v:
+            released.append(logits[-1]() is None)
+        return matmul(left, right)
+
+    with torch.autocast("cuda", dtype=torch.float16):
+        expected = layers._attention(q, k, v, [mask, pair])
+        monkeypatch.setattr(layers, "softmax_no_cast", observe_softmax)
+        monkeypatch.setattr(torch, "matmul", observe_matmul)
+        with use_protenix_fp16() as calls:
+            actual = layers._attention(q, k, v, [mask, pair])
+            assert calls["half_pair_bias"] == int(pair_rows == 8)
+    assert released == [True]
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
 
 
 @torch.no_grad()
