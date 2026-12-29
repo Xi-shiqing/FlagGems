@@ -23,20 +23,31 @@ def use_protenix_fp32(*, max_local_score_bytes=32 << 20):
 
 
 @contextmanager
-def use_protenix_fp16(*, max_local_score_bytes=32 << 20):
+def use_protenix_fp16(*, max_local_score_bytes=32 << 20, preserve_native_math=False):
     """Enable scoped FP16 inference with native PPU matrix multiplication.
 
     The triangle products write FP32 results directly into normalization.
     The single transition and ordered atom means avoid FP16 overflow and
     atomic summation noise. The FP16 attention path preserves both bias
     additions and the native softmax. Use one inference runner per process.
+
+    For inputs known to produce finite native FP16 outputs, set
+    preserve_native_math=True to keep the original precision and reductions
+    while enabling attention fusion. This disables overflow recovery.
     """
-    with _inference_kernels(max_local_score_bytes, half=True) as calls:
+    with _inference_kernels(
+        max_local_score_bytes, half=True, preserve_native_math=preserve_native_math
+    ) as calls:
         yield calls
 
 
 @contextmanager
-def _inference_kernels(max_local_score_bytes, *, half, load=None):
+def _inference_kernels(
+    max_local_score_bytes, *, half, load=None, preserve_native_math=False
+):
+    if preserve_native_math and not half:
+        raise ValueError("preserve_native_math is only available for FP16 inference")
+
     from protenix.model.modules import primitives
     from protenix.model.triangular import layers
 
@@ -54,10 +65,10 @@ def _inference_kernels(max_local_score_bytes, *, half, load=None):
             pair_bias_softmax,
         )
 
-        if half:
+        if half and not preserve_native_math:
             from flag_gems.patches import protenix_fp16
             from flag_gems.runtime.backend._thead.fused import triangle_layout
-        else:
+        elif not half:
             from flag_gems.runtime.backend._thead.ops.native_layer_norm import (
                 try_narrow_inference_norm,
             )
@@ -69,8 +80,9 @@ def _inference_kernels(max_local_score_bytes, *, half, load=None):
         fused = "runtime/backend/_thead/fused/"
         local_attention_bias = load(fused + "local_attention_bias")
         pair_bias_softmax = load(fused + "pair_bias_softmax")
-        triangle_layout = load(fused + "triangle_layout")
-        protenix_fp16 = load("patches/protenix_fp16")
+        if not preserve_native_math:
+            triangle_layout = load(fused + "triangle_layout")
+            protenix_fp16 = load("patches/protenix_fp16")
 
     try_local_attention_bias = local_attention_bias.try_local_attention_bias
     try_half_pair_bias_ = pair_bias_softmax.try_half_pair_bias_
@@ -209,7 +221,16 @@ def _inference_kernels(max_local_score_bytes, *, half, load=None):
         return result[..., : -pad["q_pad"], :] if pad["q_pad"] else result
 
     with ExitStack() as stack:
-        if half:
+        if preserve_native_math:
+            counts.update(
+                wide_bmm=0,
+                single_fp32=0,
+                ordered_mean=0,
+                triangle_layout=0,
+                msa_fp32_chunks=0,
+                half_pair_bias=0,
+            )
+        elif half:
             precision = protenix_fp16._fp16_precision(
                 layout=triangle_layout.try_triangle_layout
             )

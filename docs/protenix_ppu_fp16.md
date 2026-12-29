@@ -29,9 +29,21 @@ PROTENIX_GEMS_MODE=native examples/protenix_gems.sh pred -i input.json -o output
 | 默认 `auto` | PPU 原生矩阵乘法，启用下述数值修复 | 按需使用融合内核，加载权重时减少临时初始化 |
 | `reference` | 相同数值修复，全部使用 Torch 实现 | 无 |
 | `native` | 原始模型计算，部分输入会溢出 | 无 |
+| `fused` | 保留原始模型的精度和分组求和方式 | 只融合注意力相关运算，优化权重加载 |
 | `full` | 沿用全量注册方式 | 注册全部支持的算子 |
 
 `full` 复测全量注册，保留模型原有的数值处理。直接调用 `flag_gems.enable()` 也会全量注册。固定 seed 后，原生并行求和的顺序仍可能改变结果。做严格对照时，应使用同一份按序回放的随机数，逐样本核对坐标、五项置信度和有限性。分别记录首次启动以及预热后的多次预测耗时。
+
+## 需要保留原生 FP16 计算方式时
+
+已知原生 FP16 能正常产生有限输出、需要沿用原有舍入方式时，可以选择 `fused`。此模式适用于平头哥 FP16 推理。它保留原来的三角矩阵乘法、单体投影、分组求均值和 MSA 更新，启用注意力融合。原生并行求和仍可能使重复预测有差异。遇到溢出时预测会失败，使用默认 `auto` 可启用数值修复。
+
+```bash
+PROTENIX_GEMS_MODE=fused examples/protenix_gems.sh pred -i input.json -o output_fused \
+    -n protenix-v2 -d fp16 --enable_tf32 false --use_default_params true
+```
+
+用 `native` 对照 `fused`，可以单独测量融合在原始计算方式下的收益。用 `reference` 对照 `auto`，可以测量两边都修复溢出时的加速效果。上述模式都检查输出是否有效。
 
 ## 计算方式
 
@@ -56,7 +68,7 @@ with use_protenix_fp16() as counts:
 print(counts)
 ```
 
-同精度 Torch 对照可将上下文换为 `native_protenix_fp16()`。每次预测应提供独立、内容相同的输入。上下文会临时修改进程内 Protenix 模块的绑定，避免与其他模型、训练、全量注册或其他推理上下文同时使用。
+需要与 `fused` 相同的行为时，使用 `use_protenix_fp16(preserve_native_math=True)`。默认模式的同精度 Torch 对照可将上下文换为 `native_protenix_fp16()`。每次预测应提供独立、内容相同的输入。上下文会临时修改进程内 Protenix 模块的绑定，避免与其他模型、训练、全量注册或其他推理上下文同时使用。
 
 ## 回归测试
 

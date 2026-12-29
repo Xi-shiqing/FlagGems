@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Keep Protenix's Click option parser, including --option=value and Boolean aliases.
 # native leaves model math unchanged. reference uses the FP16 safeguards with Torch.
+# fused keeps native FP16 math and enables only the scoped fusions.
 # full keeps legacy global registration.
 set -eu
 export LAYERNORM_TYPE=torch_layernorm
@@ -21,8 +22,8 @@ import click
 import torch
 
 mode = os.environ.get("PROTENIX_GEMS_MODE", "auto")
-if mode not in ("auto", "native", "reference", "full"):
-    sys.exit("PROTENIX_GEMS_MODE must be auto, native, reference or full")
+if mode not in ("auto", "native", "reference", "fused", "full"):
+    sys.exit("PROTENIX_GEMS_MODE must be auto, native, reference, fused or full")
 src = os.environ.get("PROTENIX_GEMS_SRC")
 
 
@@ -46,14 +47,14 @@ def load_package():
 
 
 # The same explicit PPU marker is used by the FlagGems device detector.
-direct = mode == "auto" and src and "PPU_SDK" in os.environ and "flag_gems" not in sys.modules
+direct = mode in ("auto", "fused") and src and "PPU_SDK" in os.environ and "flag_gems" not in sys.modules
 if mode not in ("native", "reference"):
     if src:
         sys.path.insert(0, src)
         sys.meta_path[:] = [f for f in sys.meta_path if type(f).__module__ != "_flag_gems_editable"]
     if not direct:
         flag_gems = load_package()
-        if mode == "full" or flag_gems.vendor_name != "thead":
+        if mode == "full" or (mode != "fused" and flag_gems.vendor_name != "thead"):
             flag_gems.enable()
             mode = "full"
 
@@ -69,8 +70,8 @@ def run_prediction(**kwargs):
     if mode == "full" and not half:
         return original(**kwargs)
     ctx = click.get_current_context()
-    if mode == "reference" and not half:
-        raise click.UsageError("PROTENIX_GEMS_MODE=reference requires --dtype fp16")
+    if mode in ("reference", "fused") and not half:
+        raise click.UsageError(f"PROTENIX_GEMS_MODE={mode} requires --dtype fp16")
     # Only replace Click defaults. Explicit options, including --opt=value,
     # still win when their value happens to match the upstream default.
     if half and ctx.get_parameter_source("enable_tf32") == click.core.ParameterSource.DEFAULT:
@@ -96,16 +97,19 @@ def run_prediction(**kwargs):
                 return original(**kwargs)
             finally:
                 print("PPU FP16 reference calls", calls, file=sys.stderr, flush=True)
+    fp16_options = {"preserve_native_math": True} if mode == "fused" else {}
     if half and direct and "flag_gems" not in sys.modules:
         kernels = load_module("patches/protenix")
         inference_checkpoint = load_module("patches/protenix_checkpoint").inference_checkpoint
-        route = kernels._inference_kernels(32 << 20, half=True, load=load_module)
+        route = kernels._inference_kernels(32 << 20, half=True, load=load_module, **fp16_options)
         print("FlagGems PPU FP16 scoped imports", file=sys.stderr, flush=True)
     else:
-        load_package()
+        package = load_package()
+        if mode == "fused" and package.vendor_name != "thead":
+            raise click.UsageError("PROTENIX_GEMS_MODE=fused requires a T-Head PPU")
         from flag_gems.patches.protenix import use_protenix_fp16, use_protenix_fp32
         from flag_gems.patches.protenix_checkpoint import inference_checkpoint
-        route = use_protenix_fp16() if half else use_protenix_fp32()
+        route = use_protenix_fp16(**fp16_options) if half else use_protenix_fp32()
     with inference_checkpoint(), route as calls:
         print("FlagGems PPU", kwargs["dtype"].upper(), "native GEMMs", file=sys.stderr, flush=True)
         try:

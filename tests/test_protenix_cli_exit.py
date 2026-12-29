@@ -31,12 +31,12 @@ def enable():
     (patches / "protenix.py").write_text("""
 import os
 from contextlib import nullcontext
-def _inference_kernels(limit, *, half, load):
+def _inference_kernels(limit, *, half, load, preserve_native_math=False):
     assert half and limit > 0 and callable(load)
-    os.environ["ROUTE"] = "direct"
+    os.environ["ROUTE"] = "direct-fused" if preserve_native_math else "direct"
     return nullcontext({})
-def use_protenix_fp16():
-    os.environ["ROUTE"] = "fp16"
+def use_protenix_fp16(*, preserve_native_math=False):
+    os.environ["ROUTE"] = "fused" if preserve_native_math else "fp16"
     return nullcontext({})
 def use_protenix_fp32():
     os.environ["ROUTE"] = "fp32"
@@ -206,6 +206,7 @@ def test_fp16_exit_status(run_cli, scenario, ok):
     "mode,vendor,options,expected",
     [
         ("auto", "thead", "-d fp16", ("fp16", "fp16", False, "torch", "torch")),
+        ("fused", "thead", "-d fp16", ("fused", "fp16", False, "torch", "torch")),
         ("full", "thead", "--dtype=fp16", ("full", "fp16", False, "torch", "torch")),
         (
             "reference",
@@ -268,6 +269,7 @@ def test_cli_precision_options(run_cli, mode, vendor, options, expected):
     [
         ("auto", "-d fp16", "direct"),
         ("auto", "--dtype=fp16", "direct"),
+        ("fused", "--dtype=fp16", "direct-fused"),
         ("auto", "-d fp32 --enable_tf32 false", "fp32"),
         ("auto", "--dtype fp32 --enable_tf32 true", "full"),
         ("auto", "-d bf16", "full"),
@@ -277,7 +279,8 @@ def test_cli_precision_options(run_cli, mode, vendor, options, expected):
     ],
 )
 def test_ppu_sdk_imports(run_cli, mode, options, expected):
-    scenario = "scoped" if expected in ("native", "reference", "direct") else "valid"
+    scoped = expected in ("native", "reference", "direct", "direct-fused")
+    scenario = "scoped" if scoped else "valid"
     result = run_cli(*options.split(), mode=mode, sdk=True, scenario=scenario)
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout)[0] == expected
@@ -316,3 +319,26 @@ def test_existing_package_import(run_cli, options, expected):
     result = run_cli(*options.split(), mode="auto", sdk=True, scenario="preimport")
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout)[0] == expected
+
+
+@pytest.mark.parametrize("dtype,sdk", [("fp32", False), ("bf16", True)])
+def test_fused_requires_fp16(run_cli, dtype, sdk):
+    result = run_cli("-d", dtype, mode="fused", sdk=sdk)
+    assert result.returncode != 0
+    assert "PROTENIX_GEMS_MODE=fused requires --dtype fp16" in result.stderr
+
+
+@pytest.mark.parametrize("scenario,sdk", [("valid", False), ("preimport", True)])
+def test_fused_requires_ppu(run_cli, scenario, sdk):
+    result = run_cli(
+        "-d", "fp16", mode="fused", vendor="nvidia", scenario=scenario, sdk=sdk
+    )
+    assert result.returncode != 0
+    assert "PROTENIX_GEMS_MODE=fused requires a T-Head PPU" in result.stderr
+
+
+@pytest.mark.parametrize("sdk", [False, True])
+def test_fused_rejects_nonfinite_predictions(run_cli, sdk):
+    result = run_cli("-d", "fp16", mode="fused", sdk=sdk, scenario="coordinate_nan")
+    assert result.returncode != 0
+    assert "FP16 prediction failed" in result.stderr

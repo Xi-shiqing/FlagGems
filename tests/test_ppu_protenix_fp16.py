@@ -169,6 +169,57 @@ def test_fp16_triangle_attention(fp16_scope, mask_dtype):
                     assert calls["half_pair_bias"] == int(i == len(biases) - 1)
 
 
+@torch.no_grad()
+def test_fp16_preserve_native_math():
+    pytest.importorskip("protenix.model.triangular.triangular")
+    from protenix.model import utils
+    from protenix.model.modules import pairformer, primitives
+    from protenix.model.triangular import layers, triangular
+
+    from flag_gems.patches.protenix import use_protenix_fp16
+
+    def bindings():
+        return (
+            triangular.torch,
+            primitives.Transition.forward,
+            utils.scatter,
+            pairformer.MSAStack.inference_forward,
+            layers.OpenFoldLayerNorm.forward,
+            layers._attention,
+            primitives._local_attention,
+        )
+
+    original = bindings()
+    q = torch.randn(4, 2, 8, 16, device="cuda", dtype=torch.float16)
+    mask = torch.randn(4, 1, 1, 8, device=q.device)
+    pair = torch.randn(1, 2, 8, 8, device=q.device, dtype=q.dtype)
+    with torch.autocast("cuda", dtype=torch.float16):
+        expected = layers._attention(q, q, q, [mask, pair])
+        with pytest.raises(RuntimeError, match="cleanup"):
+            with use_protenix_fp16(preserve_native_math=True) as calls:
+                assert bindings()[:5] == original[:5]
+                assert layers._attention is not original[5]
+                assert primitives._local_attention is not original[6]
+                actual = layers._attention(q, q, q, [mask, pair])
+                assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+                assert calls["half_pair_bias"] == 1 and sum(calls.values()) == 1
+                raise RuntimeError("cleanup")
+    assert bindings() == original
+    with use_protenix_fp16() as default:
+        assert default.keys() == calls.keys()
+        assert all(a is not b for a, b in zip(bindings()[:4], original[:4]))
+        assert layers.OpenFoldLayerNorm.forward is original[4]
+    assert bindings() == original
+
+
+def test_preserve_native_math_requires_fp16():
+    from flag_gems.patches.protenix import _inference_kernels
+
+    with pytest.raises(ValueError, match="preserve_native_math"):
+        with _inference_kernels(0, half=False, preserve_native_math=True):
+            pass
+
+
 def test_fp16_cleanup_and_fp32_scope(fp16_scope):
     from protenix.model import utils
     from protenix.model.modules import primitives
