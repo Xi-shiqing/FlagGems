@@ -22,8 +22,9 @@ import triton.language as tl
 
 from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import libentry, libtuner, pointwise_dynamic
+from flag_gems.utils import libentry, libtuner
 from flag_gems.utils import native_output_allocation as _native_output
+from flag_gems.utils import pointwise_dynamic
 from flag_gems.utils.shape_utils import broadcast, volume
 
 logger = logging.getLogger(__name__)
@@ -80,9 +81,7 @@ def mul_broadcast_get_configs():
 
 
 @triton.jit
-def _mul_ppu_flat_kernel(
-    a_ptr, b_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr
-):
+def _mul_ppu_flat_kernel(a_ptr, b_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
     """Flat contiguous FP32 multiply for the PPU's large tensor family."""
     pid = tl.program_id(0).to(tl.int64)
     offsets = (pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)).to(tl.int64)
@@ -96,7 +95,7 @@ def _mul_ppu_flat_kernel(
 def _mul_ppu_lastdim_broadcast_kernel(
     a_ptr, b_ptr, out_ptr, n_elements, last_dim, BLOCK_SIZE: tl.constexpr
 ):
-    """Flat FP32 multiply for ``A[d0,d1,d2] * B[d0,d1,1]``.
+    """FP32 arithmetic for ``A[d0,d1,d2] * B[d0,d1,1]``.
 
     This is the other large multiply family in the Protenix trace.  The
     generic N-D path performs a div/mod decomposition and stride accumulation
@@ -109,7 +108,7 @@ def _mul_ppu_lastdim_broadcast_kernel(
     mask = offsets < n_elements
     a = tl.load(a_ptr + offsets, mask=mask, other=0.0)
     b = tl.load(b_ptr + offsets // last_dim, mask=mask, other=0.0)
-    tl.store(out_ptr + offsets, a * b, mask=mask)
+    tl.store(out_ptr + offsets, a.to(tl.float32) * b, mask=mask)
 
 
 def _try_ppu_flat_mul(a_t, b_t, output):
@@ -180,9 +179,10 @@ def _try_ppu_lastdim_broadcast_mul(a_t, b_t, output):
         )
         != "1"
         or runtime_device.vendor_name != "thead"
-        or a_t.dtype != torch.float32
         or b_t.dtype != torch.float32
-        or output.dtype != torch.float32
+        or a_t.dtype not in (torch.float32, torch.float16, torch.bfloat16)
+        or output.dtype != a_t.dtype
+        or a_t.device != b_t.device
         or a_t.ndim != 3
         or b_t.shape != (a_t.shape[0], a_t.shape[1], 1)
         or output.shape != a_t.shape
@@ -591,6 +591,16 @@ def _broadcasted_stride(shape, stride, out_shape):
     return tuple(result)
 
 
+def _can_store_mul_result(dtype, target):
+    # A floating destination may be narrower than the promoted arithmetic.
+    # Keep both inputs promoted until the final store (e.g. half *= float).
+    return dtype == target or (
+        dtype.is_floating_point
+        and target.is_floating_point
+        and torch.can_cast(dtype, target)
+    )
+
+
 def _real_output(a_t, b_t, out=None):
     out_shape = _broadcast_shape(a_t, b_t)
     if out is None:
@@ -601,7 +611,7 @@ def _real_output(a_t, b_t, out=None):
         raise RuntimeError(
             f"output with shape {tuple(out.shape)} cannot be broadcast to {out_shape}"
         )
-    if out.dtype != a_t.dtype:
+    if not _can_store_mul_result(a_t.dtype, out.dtype):
         raise RuntimeError(
             f"output dtype {out.dtype} does not match result dtype {a_t.dtype}"
         )
@@ -905,8 +915,17 @@ def mul_(A, B):
     logger.debug("GEMS MUL_")
     if not isinstance(A, torch.Tensor):
         raise TypeError("mul_ expects the first argument to be a tensor")
+    # Promote each value in registers instead of copying the full input to
+    # FP32 and then launching a separate broadcast kernel for the mask.
+    if (
+        A.dtype in (torch.float16, torch.bfloat16)
+        and isinstance(B, torch.Tensor)
+        and _is_accelerator_device(A.device)
+        and _try_ppu_lastdim_broadcast_mul(A, B, A)
+    ):
+        return A
     dtype = _result_dtype(A, B)
-    if dtype != A.dtype:
+    if not _can_store_mul_result(dtype, A.dtype):
         raise RuntimeError(
             f"result type {dtype} cannot be cast to inplace dtype {A.dtype}"
         )
