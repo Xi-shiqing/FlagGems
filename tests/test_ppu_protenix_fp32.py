@@ -98,6 +98,29 @@ def test_narrow_norm(width, affine):
     torch.testing.assert_close(result.cpu(), ref.float(), atol=2e-5, rtol=1e-5)
 
 
+@pytest.mark.parametrize("width", [3, 7, 15, 16, 31, 32, 57, 63, 64])
+@torch.no_grad()
+def test_narrow_norm_small_variance(width):
+    from flag_gems.runtime.backend._thead.ops.native_layer_norm import (
+        try_narrow_inference_norm,
+    )
+
+    # A reciprocal error on a constant row is magnified by rsqrt(eps).
+    # On nearly constant rows, the exact mean may lie between FP32 values.
+    values = torch.tensor([1.0, -1.0, 12.3, -12.3, 1024.0, -1024.0])
+    base = values[:, None].expand(-1, width).clone()
+    base[-2, 0] += 2**-13
+    base[-1, -1] -= 2**-13
+    x = base.repeat(1 + 32768 // base.numel(), 1)
+    w = torch.linspace(-2.5, 2.5, width)
+    b = torch.linspace(-0.01, 0.01, width)
+    y = try_narrow_inference_norm(x.cuda(), (width,), w.cuda(), b.cuda(), 1e-5)
+    ref = torch.nn.functional.layer_norm(
+        x.double(), (width,), w.double(), b.double(), 1e-5
+    )
+    torch.testing.assert_close(y.cpu(), ref.float(), atol=2e-5, rtol=1e-5)
+
+
 def test_narrow_norm_guards():
     from flag_gems.runtime.backend._thead.ops.native_layer_norm import (
         try_narrow_inference_norm,

@@ -31,6 +31,12 @@ def tiled_norm(
     values = tl.load(x + offset, mask=valid, other=0.0).to(tl.float32)
     row_mean = tl.sum(values, 1) / width
     centered = values - row_mean[:, None]
+    if width <= 64 and width > 1:
+        # Tiny mean errors are amplified on nearly constant rows. Correct
+        # the residual directly, excluding padding. Adding the correction
+        # back to a rounded mean can lose it a second time.
+        residual = tl.sum(tl.where(valid, centered, 0.0), 1) / width
+        centered = centered - residual[:, None]
     variance = tl.sum(tl.where(valid, centered * centered, 0.0), 1) / width
     inv_std = tl.math.rsqrt(variance + eps)
     if mean is not None:
