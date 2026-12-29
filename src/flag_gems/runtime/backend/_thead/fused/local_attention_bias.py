@@ -4,8 +4,6 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.runtime import torch_device_fn
-
 
 @triton.jit(do_not_specialize=["length", "windows"])
 def _window_bias(
@@ -64,7 +62,7 @@ def try_local_attention_bias(bias, length, queries, keys):
     width = triton.next_power_of_2(keys)
     tile = min(32, 1024 // width)
     out = torch.empty(bias.shape, device=bias.device, dtype=bias.dtype)
-    with torch_device_fn.device(bias.device):
+    with torch.cuda.device(bias.device):
         _window_bias[(triton.cdiv(rows, tile),)](
             bias,
             out,

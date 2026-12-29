@@ -1,11 +1,10 @@
 """Scoped T-Head inference integration for Protenix's Torch triangle path."""
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from functools import wraps
+from unittest.mock import patch
 
 import torch
-
-import flag_gems
 
 
 @contextmanager
@@ -19,26 +18,63 @@ def use_protenix_fp32(*, max_local_score_bytes=32 << 20):
     Enter instead of registering all ATen operators. The Protenix module bindings
     are process-wide until exit. Do not overlap contexts or use concurrent models.
     """
-    if flag_gems.vendor_name != "thead":
-        raise RuntimeError("use_protenix_fp32 requires the T-Head backend")
-    if getattr(flag_gems, "current_work_registrar", None) is not None:
-        raise RuntimeError(
-            "Enter use_protenix_fp32 without other FlagGems registrations"
-        )
+    with _inference_kernels(max_local_score_bytes, half=False) as calls:
+        yield calls
 
+
+@contextmanager
+def use_protenix_fp16(*, max_local_score_bytes=32 << 20):
+    """Enable scoped FP16 inference with native PPU matrix multiplication.
+
+    The triangle products write FP32 results directly into normalization.
+    The single transition and ordered atom means avoid FP16 overflow and
+    atomic summation noise. The FP16 attention path preserves both bias
+    additions and the native softmax. Use one inference runner per process.
+    """
+    with _inference_kernels(max_local_score_bytes, half=True) as calls:
+        yield calls
+
+
+@contextmanager
+def _inference_kernels(max_local_score_bytes, *, half, load=None):
     from protenix.model.modules import primitives
     from protenix.model.triangular import layers
 
-    from flag_gems.runtime.backend._thead.fused.local_attention_bias import (
-        try_local_attention_bias,
-    )
-    from flag_gems.runtime.backend._thead.fused.pair_bias_softmax import (
-        try_pair_bias_softmax_,
-    )
-    from flag_gems.runtime.backend._thead.ops.native_layer_norm import (
-        try_narrow_inference_norm,
-    )
+    if load is None:
+        import flag_gems
 
+        name = "use_protenix_fp16" if half else "use_protenix_fp32"
+        if flag_gems.vendor_name != "thead":
+            raise RuntimeError(f"{name} requires the T-Head backend")
+        if getattr(flag_gems, "current_work_registrar", None) is not None:
+            raise RuntimeError(f"Enter {name} without other FlagGems registrations")
+
+        from flag_gems.runtime.backend._thead.fused import (
+            local_attention_bias,
+            pair_bias_softmax,
+        )
+
+        if half:
+            from flag_gems.patches import protenix_fp16
+            from flag_gems.runtime.backend._thead.fused import triangle_layout
+        else:
+            from flag_gems.runtime.backend._thead.ops.native_layer_norm import (
+                try_narrow_inference_norm,
+            )
+    else:
+        # The single-process PPU CLI can load these same files directly
+        # without importing the package-wide ATen registry at startup.
+        if not half:
+            raise ValueError("The standalone loader is only for PPU FP16 inference")
+        fused = "runtime/backend/_thead/fused/"
+        local_attention_bias = load(fused + "local_attention_bias")
+        pair_bias_softmax = load(fused + "pair_bias_softmax")
+        triangle_layout = load(fused + "triangle_layout")
+        protenix_fp16 = load("patches/protenix_fp16")
+
+    try_local_attention_bias = local_attention_bias.try_local_attention_bias
+    try_half_pair_bias_ = pair_bias_softmax.try_half_pair_bias_
+    try_pair_bias_softmax_ = pair_bias_softmax.try_pair_bias_softmax_
     attention = layers._attention
     norm = layers.OpenFoldLayerNorm.forward
     local = primitives._local_attention
@@ -50,7 +86,16 @@ def use_protenix_fp32(*, max_local_score_bytes=32 << 20):
             torch.is_grad_enabled()
             or query.ndim != 4
             or not query.is_cuda
-            or query.dtype != torch.float32
+            or (
+                query.dtype != torch.float32
+                and not (
+                    half
+                    and query.dtype == torch.float16
+                    and query.dtype == key.dtype == value.dtype
+                    and torch.is_autocast_enabled()
+                    and torch.get_autocast_dtype("cuda") == torch.float16
+                )
+            )
             or not isinstance(biases, (list, tuple))
             or len(biases) != 2
         ):
@@ -59,6 +104,13 @@ def use_protenix_fp32(*, max_local_score_bytes=32 << 20):
         # Keep the model's two matmuls on the native dispatch path. The
         # intermediate is private to this invocation and safe to consume.
         scores = torch.matmul(query, key.transpose(-1, -2))
+        if half and scores.dtype == torch.float16:
+            if try_half_pair_bias_(scores, biases[0], biases[1]) is None:
+                for bias in biases:
+                    scores += bias
+            else:
+                counts["half_pair_bias"] += 1
+            return torch.matmul(layers.softmax_no_cast(scores, -1), value)
         probabilities = try_pair_bias_softmax_(scores, biases[0], biases[1])
         if probabilities is None:
             for bias in biases:
@@ -156,12 +208,20 @@ def use_protenix_fp32(*, max_local_score_bytes=32 << 20):
         result = result.flatten(-3, -2)
         return result[..., : -pad["q_pad"], :] if pad["q_pad"] else result
 
-    primitives._local_attention = local_attention
-    layers._attention = attend
-    layers.OpenFoldLayerNorm.forward = normalize
-    try:
+    with ExitStack() as stack:
+        if half:
+            precision = protenix_fp16._fp16_precision(
+                layout=triangle_layout.try_triangle_layout
+            )
+            counters = stack.enter_context(precision)
+            counters.update(counts, half_pair_bias=0)
+            counts = counters
+        else:
+            stack.enter_context(
+                patch.object(layers.OpenFoldLayerNorm, "forward", normalize)
+            )
+        stack.enter_context(
+            patch.object(primitives, "_local_attention", local_attention)
+        )
+        stack.enter_context(patch.object(layers, "_attention", attend))
         yield counts
-    finally:
-        primitives._local_attention = local
-        layers.OpenFoldLayerNorm.forward = norm
-        layers._attention = attention
